@@ -1,11 +1,14 @@
-use std::str::FromStr;
+use std::{str::FromStr, time::SystemTime};
 
 use age_core::secrecy::zeroize::Zeroize;
 use dialoguer::Password;
 use rand::{rngs::OsRng, Rng, RngCore};
-use x509::RelativeDistinguishedName;
+use x509_cert::{
+    der::referenced::OwnedToRef, serial_number::SerialNumber, spki::SubjectPublicKeyInfoRef,
+    time::Validity,
+};
 use yubikey::{
-    certificate::{Certificate, PublicKeyInfo},
+    certificate::Certificate,
     piv::{generate as yubikey_generate, AlgorithmId, RetiredSlotId, SlotId},
     Key, PinPolicy, TouchPolicy, YubiKey,
 };
@@ -15,9 +18,12 @@ use crate::{
     fl,
     key::{self, Stub},
     native::{mlkem768p256tag, p256tag},
-    util::{Metadata, POLICY_EXTENSION_OID},
-    Recipient, BINARY_NAME, USABLE_SLOTS,
+    util::{Metadata, UsagePolicies},
+    Recipient, USABLE_SLOTS,
 };
+
+mod certificate;
+use certificate::{subject as certificate_subject, RawExtension};
 
 pub(crate) const DEFAULT_IDENTITY_TYPE: IdentityType = IdentityType::TagPq;
 pub(crate) const DEFAULT_PIN_POLICY: PinPolicy = PinPolicy::Once;
@@ -93,8 +99,10 @@ impl IdentityBuilder {
             }
         };
 
-        let pin_policy = self.pin_policy.unwrap_or(DEFAULT_PIN_POLICY);
-        let touch_policy = self.touch_policy.unwrap_or(DEFAULT_TOUCH_POLICY);
+        let policies = UsagePolicies {
+            pin: self.pin_policy.unwrap_or(DEFAULT_PIN_POLICY),
+            touch: self.touch_policy.unwrap_or(DEFAULT_TOUCH_POLICY),
+        };
 
         eprintln!("{}", fl!("builder-gen-key"));
 
@@ -108,25 +116,35 @@ impl IdentityBuilder {
             yubikey,
             SlotId::Retired(slot),
             identity_type.algorithm(),
-            pin_policy,
-            touch_policy,
+            policies.pin,
+            policies.touch,
         )?;
 
-        let (pending_identity, recipient) = identity_type.recipient(&generated)?;
+        // TODO: https://github.com/RustCrypto/formats/issues/1488
+        // Document `OwnedToRef` usage in top-level docs somewhere (either of the
+        // crate, or of `SubjectPublicKeyInfoOwned` so we know how to get a reference).
+        let (pending_identity, recipient) = identity_type.recipient(generated.owned_to_ref())?;
         let stub = Stub::new(yubikey.serial(), slot, &recipient);
 
         eprintln!();
         eprintln!("{}", fl!("builder-gen-cert"));
 
         // Pick a random serial for the new self-signed certificate.
-        let mut serial = [0; 20];
-        OsRng.fill_bytes(&mut serial);
+        let serial = {
+            // TODO: https://github.com/RustCrypto/formats/pull/1270
+            // adds `SerialNumber::generate`; use it when available.
+            let mut serial = [0; 20];
+            OsRng.fill_bytes(&mut serial);
+            // DER INTEGER must fit in 20 octets without a sign-padding octet.
+            serial[0] &= 0x7f;
+            SerialNumber::new(&serial).expect("valid")
+        };
 
         let name = self
             .name
             .unwrap_or(format!("age identity {}", hex::encode(stub.tag)));
 
-        if let PinPolicy::Always = pin_policy {
+        if let PinPolicy::Always = policies.pin {
             // We need to enter the PIN again.
             let pin = Password::new()
                 .with_prompt(fl!(
@@ -137,33 +155,41 @@ impl IdentityBuilder {
                 .interact()?;
             yubikey.verify_pin(pin.as_bytes())?;
         }
-        if let TouchPolicy::Never = touch_policy {
+        if let TouchPolicy::Never = policies.touch {
             // No need to touch YubiKey
         } else {
             eprintln!("{}", fl!("builder-touch-yk"));
         }
 
-        let cert = pending_identity.generate_certificate(
-            x509::Extension::regular(
-                POLICY_EXTENSION_OID,
-                &[pin_policy.into(), touch_policy.into()],
-            ),
-            |extensions| {
-                let cert = Certificate::generate_self_signed(
-                    yubikey,
-                    SlotId::Retired(slot),
-                    serial,
-                    None,
-                    &[
-                        RelativeDistinguishedName::organization(BINARY_NAME),
-                        RelativeDistinguishedName::organizational_unit(env!("CARGO_PKG_VERSION")),
-                        RelativeDistinguishedName::common_name(&name),
-                    ],
-                    generated,
-                    extensions,
-                )?;
-
-                Ok(cert)
+        let pq_extension = pending_identity.extension();
+        // TODO: https://github.com/iqlusioninc/yubikey.rs/issues/581
+        let cert = Certificate::generate_self_signed::<_, p256::NistP256>(
+            yubikey,
+            SlotId::Retired(slot),
+            serial,
+            Validity {
+                not_before: SystemTime::now().try_into().map_err(Error::Build)?,
+                not_after: x509_cert::time::Time::INFINITY,
+            },
+            // TODO: https://github.com/RustCrypto/formats/issues/1489
+            certificate_subject(&name).map_err(Error::Build)?,
+            generated,
+            // TODO: https://github.com/RustCrypto/formats/issues/1490
+            // TODO: https://github.com/iqlusioninc/yubikey.rs/issues/580
+            |builder| {
+                builder.add_extension(&policies).map_err(|e| match e {
+                    x509_cert::builder::Error::Asn1(error) => error,
+                    e => panic!("Cannot handle this error with the yubikey 0.8 crate: {e}"),
+                })?;
+                if let Some(extension) = &pq_extension {
+                    builder
+                        .add_extension(&RawExtension(extension))
+                        .map_err(|e| match e {
+                            x509_cert::builder::Error::Asn1(error) => error,
+                            e => panic!("Cannot handle this error with the yubikey 0.8 crate: {e}"),
+                        })?;
+                }
+                Ok(())
             },
         )?;
 
@@ -207,7 +233,10 @@ impl IdentityType {
         }
     }
 
-    fn recipient(self, spki: &PublicKeyInfo) -> Result<(PendingIdentity, Recipient), Error> {
+    fn recipient(
+        self,
+        spki: SubjectPublicKeyInfoRef<'_>,
+    ) -> Result<(PendingIdentity, Recipient), Error> {
         match self {
             Self::Tag => Ok((
                 PendingIdentity::Tag,
@@ -240,22 +269,13 @@ enum PendingIdentity {
 }
 
 impl PendingIdentity {
-    fn generate_certificate(
-        self,
-        policy_extension: x509::Extension<'_, &'static [u64]>,
-        f: impl FnOnce(&[x509::Extension<'_, &'static [u64]>]) -> Result<Certificate, Error>,
-    ) -> Result<Certificate, Error> {
+    fn extension(self) -> Option<x509_cert::ext::Extension> {
         match self {
-            Self::Tag => f(&[policy_extension]),
-
+            Self::Tag => None,
             Self::TagPq { mut dk_seed } => {
-                let cert = mlkem768p256tag::encode_ml_kem_768_seed(&dk_seed, |pq_ext| {
-                    f(&[pq_ext, policy_extension])
-                })?;
-
+                let extension = mlkem768p256tag::encode_ml_kem_768_seed(&dk_seed);
                 dk_seed.zeroize();
-
-                Ok(cert)
+                Some(extension)
             }
         }
     }
