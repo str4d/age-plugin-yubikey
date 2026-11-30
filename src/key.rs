@@ -14,7 +14,7 @@ use std::iter;
 use std::os::unix::net::UnixStream;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
-use x509_parser::der_parser::oid::Oid;
+use x509_cert::der::oid::ObjectIdentifier;
 use yubikey::{
     certificate::Certificate,
     piv::{decrypt_data, AlgorithmId, RetiredSlotId, SlotId},
@@ -35,7 +35,7 @@ const ONE_SECOND: Duration = Duration::from_secs(1);
 const FIFTEEN_SECONDS: Duration = Duration::from_secs(15);
 
 /// The set of OIDs that we understand and use when parsing YubiKey slot certificates.
-const KNOWN_OIDS: &[&[u64]] = &[
+const KNOWN_OIDS: &[ObjectIdentifier] = &[
     POLICY_EXTENSION_OID,
     mlkem768p256tag::ML_KEM_768_SEED_EXTENSION_OID,
 ];
@@ -471,21 +471,19 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
 pub(crate) fn identify_recipient(
     cert: &Certificate,
 ) -> Option<(Recipient, Option<mlkem768p256tag::PqPrivateKey>)> {
-    let known_oids = KNOWN_OIDS
-        .iter()
-        .map(|oid| Oid::from(oid).unwrap())
-        .collect::<Vec<_>>();
-
     // If the certificate contains any unrecognised critical extensions, reject it: we
     // don't know how to correctly use the identity. In particular, some identities store
     // parts of their private key material in certificate extensions to work around
     // hardware limitations. Not understanding these extensions could lead to encrypting
     // with the wrong protocol and violating security assumptions.
-    let (_, c) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
-    if c.tbs_certificate
-        .extensions()
+    if cert
+        .cert
+        .tbs_certificate
+        .extensions
+        .as_deref()
+        .unwrap_or_default()
         .iter()
-        .any(|ext| ext.critical && !known_oids.contains(&ext.oid))
+        .any(|ext| ext.critical && !KNOWN_OIDS.contains(&ext.extn_id))
     {
         return None;
     }
