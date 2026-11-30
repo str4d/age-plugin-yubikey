@@ -404,7 +404,10 @@ fn main() -> Result<(), Error> {
             .report(true)
             .interact_opt()?
         {
-            Some(yk) => readers_list[yk].open()?,
+            // The discovery connections have been released, so an agent may have
+            // reclaimed the device. Interrupt it again if needed, then keep this
+            // connection for all remaining YubiKey operations in the setup flow.
+            Some(yk) => key::open_connection(&readers_list[yk])?,
             None => return Ok(()),
         };
 
