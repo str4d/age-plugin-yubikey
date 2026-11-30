@@ -150,10 +150,17 @@ fn hunt_agents() -> bool {
 fn open_sesame(
     op: impl Fn() -> Result<YubiKey, yubikey::Error>,
 ) -> Result<YubiKey, yubikey::Error> {
+    open_with_agent_retry(op, hunt_agents)
+}
+
+fn open_with_agent_retry<T>(
+    op: impl Fn() -> Result<T, yubikey::Error>,
+    interrupt_agents: impl FnOnce() -> bool,
+) -> Result<T, yubikey::Error> {
     op().or_else(|e| match e {
         yubikey::Error::PcscError {
             inner: Some(pcsc::Error::SharingViolation),
-        } if hunt_agents() => op(),
+        } if interrupt_agents() => op(),
         _ => Err(e),
     })
 }
@@ -856,9 +863,109 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use yubikey::{piv::RetiredSlotId, Serial};
 
-    use super::Stub;
+    use super::{open_with_agent_retry, Stub};
+
+    fn sharing_violation() -> yubikey::Error {
+        yubikey::Error::PcscError {
+            inner: Some(pcsc::Error::SharingViolation),
+        }
+    }
+
+    #[test]
+    fn reconnect_interrupts_agent_again_after_discovery() {
+        let agent_holds_card = Cell::new(true);
+        let interrupts = Cell::new(0);
+        let attempts = Cell::new(0);
+
+        // Model discovery followed by opening the selected reader. Releasing the
+        // discovery connection lets the SSH agent reclaim the card before selection.
+        for _ in 0..2 {
+            let result = open_with_agent_retry(
+                || {
+                    attempts.set(attempts.get() + 1);
+                    if agent_holds_card.get() {
+                        Err(sharing_violation())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    interrupts.set(interrupts.get() + 1);
+                    agent_holds_card.set(false);
+                    true
+                },
+            );
+            assert!(result.is_ok());
+            agent_holds_card.set(true);
+        }
+        assert_eq!(interrupts.get(), 2);
+        assert_eq!(attempts.get(), 4);
+    }
+
+    #[test]
+    fn uncontended_connection_does_not_interrupt_agents() {
+        assert!(open_with_agent_retry(
+            || Ok(()),
+            || panic!("an uncontended connection should not interrupt agents"),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn connection_errors_do_not_interrupt_agents() {
+        let result = open_with_agent_retry::<()>(
+            || Err(yubikey::Error::NotFound),
+            || panic!("only sharing violations should interrupt agents"),
+        );
+        assert!(matches!(result, Err(yubikey::Error::NotFound)));
+    }
+
+    #[test]
+    fn sharing_violation_without_agent_is_not_retried() {
+        let attempts = Cell::new(0);
+        let result = open_with_agent_retry::<()>(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(sharing_violation())
+            },
+            || false,
+        );
+        assert!(matches!(
+            result,
+            Err(yubikey::Error::PcscError {
+                inner: Some(pcsc::Error::SharingViolation),
+            })
+        ));
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn failed_connection_retry_is_returned() {
+        let attempts = Cell::new(0);
+        let interrupts = Cell::new(0);
+        let result = open_with_agent_retry::<()>(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(sharing_violation())
+            },
+            || {
+                interrupts.set(interrupts.get() + 1);
+                true
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(yubikey::Error::PcscError {
+                inner: Some(pcsc::Error::SharingViolation),
+            })
+        ));
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(interrupts.get(), 1);
+    }
 
     #[test]
     fn stub_round_trip() {

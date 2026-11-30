@@ -28,6 +28,15 @@ to 0.3.0 are beta releases.
   identity files instead of `age1yubikey1..` recipients. The latter is now only
   shown in comments for identities generated with `age-plugin-yubikey 0.5.0` or
   earlier.
+- On Unix, after releasing a YubiKey without resetting it (for example, after
+  decryption or a read-only operation), `age-plugin-yubikey` now requests
+  identities from the SSH agent at `SSH_AUTH_SOCK`. This lets agents such as
+  `yubikey-agent` reconnect promptly, helping preserve the PIN cache against OS
+  power management while the device is idle. SSH-agent communication failures
+  do not fail the operation.
+  - Interactive setup lets agents reclaim YubiKeys during device selection,
+    asks them to release the selected YubiKey again if needed, and holds that
+    connection for all remaining YubiKey operations.
 
 ## [0.3.4], [0.4.1], [0.5.1] - 2026-04-08
 ### Fixed
