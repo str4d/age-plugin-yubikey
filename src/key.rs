@@ -14,7 +14,7 @@ use std::iter;
 use std::os::unix::net::UnixStream;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
-use x509_cert::der::oid::ObjectIdentifier;
+use x509_cert::der::{oid::ObjectIdentifier, referenced::OwnedToRef};
 use yubikey::{
     certificate::Certificate,
     piv::{decrypt_data, AlgorithmId, RetiredSlotId, SlotId},
@@ -26,10 +26,85 @@ use crate::{
     error::Error,
     fl,
     native::{mlkem768p256tag, p256tag},
+    piv_data::SlotDataClassification,
     recipient::TAG_BYTES,
     util::{otp_serial_prefix, Metadata, POLICY_EXTENSION_OID},
     Recipient, IDENTITY_PREFIX,
 };
+
+fn metadata_matches(
+    algorithm: yubikey::piv::ManagementAlgorithmId,
+    reported: Option<&[u8]>,
+    spki: &[u8],
+) -> Result<bool, Error> {
+    if algorithm != yubikey::piv::ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256) {
+        return Ok(false);
+    }
+    Ok(reported.ok_or(Error::InvalidPivData)? == spki)
+}
+
+fn checked_recipient(yubikey: &mut YubiKey, slot: SlotId, cert: &Certificate) -> Option<Recipient> {
+    let result = (|| {
+        let recipient = identify_recipient(cert).ok_or(Error::InvalidPivData)?;
+        let spki = mlkem768p256tag::storage::p256_spki(cert.subject_pki())?;
+        match yubikey::piv::metadata(yubikey, slot) {
+            Ok(metadata) => {
+                let reported = metadata
+                    .public
+                    .as_ref()
+                    .map(|public| mlkem768p256tag::storage::p256_spki(public.owned_to_ref()))
+                    .transpose()?;
+                if !metadata_matches(metadata.algorithm, reported.as_deref(), &spki)? {
+                    return Err(Error::InvalidPivData);
+                }
+            }
+            // GET METADATA returned “instruction not supported” (6D00).
+            Err(yubikey::Error::NotSupported) => {}
+            Err(error) => return Err(Error::YubiKey(error)),
+        }
+        let classification = crate::piv_data::SlotData::classify(yubikey, slot, &spki)?;
+        if matches!(
+            (&recipient, classification),
+            (Recipient::P256Tag(_), SlotDataClassification::Bound { .. })
+        ) {
+            return Err(Error::InvalidPivData);
+        }
+        if classification == SlotDataClassification::Unusable {
+            return Err(Error::InvalidPivData);
+        }
+        Ok(recipient)
+    })();
+    result.ok()
+}
+
+/// Returns whether a hybrid identity's slot lacks a usable ML-KEM private seed, in
+/// which case files encrypted to its recipient cannot be decrypted with this token.
+///
+/// Recipients are derived from the certificate alone, so this is not detected when
+/// listing or encrypting unless it is checked for explicitly.
+pub(crate) fn hybrid_seed_is_missing(
+    yubikey: &mut YubiKey,
+    slot: RetiredSlotId,
+    cert: &Certificate,
+    recipient: &Recipient,
+) -> bool {
+    if !matches!(recipient, Recipient::MlKem768P256Tag(_)) {
+        return false;
+    }
+    let classification = mlkem768p256tag::storage::p256_spki(cert.subject_pki()).and_then(|spki| {
+        crate::piv_data::SlotData::classify(yubikey, SlotId::Retired(slot), &spki)
+    });
+    !has_hybrid_seed(classification.ok())
+}
+
+fn has_hybrid_seed(classification: Option<SlotDataClassification>) -> bool {
+    matches!(
+        classification,
+        Some(SlotDataClassification::Bound {
+            has_hybrid_key: true
+        })
+    )
+}
 
 const ONE_SECOND: Duration = Duration::from_secs(1);
 const FIFTEEN_SECONDS: Duration = Duration::from_secs(15);
@@ -37,7 +112,7 @@ const FIFTEEN_SECONDS: Duration = Duration::from_secs(15);
 /// The set of OIDs that we understand and use when parsing YubiKey slot certificates.
 const KNOWN_OIDS: &[ObjectIdentifier] = &[
     POLICY_EXTENSION_OID,
-    mlkem768p256tag::ML_KEM_768_SEED_EXTENSION_OID,
+    mlkem768p256tag::storage::PUBLIC_KEY_EXTENSION_OID,
 ];
 
 pub(crate) fn is_connected(reader: Reader) -> bool {
@@ -468,38 +543,42 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
 }
 
 /// Parses the certificate to identify the preferred recipient type it corresponds to.
-pub(crate) fn identify_recipient(
-    cert: &Certificate,
-) -> Option<(Recipient, Option<mlkem768p256tag::PqPrivateKey>)> {
-    // If the certificate contains any unrecognised critical extensions, reject it: we
-    // don't know how to correctly use the identity. In particular, some identities store
-    // parts of their private key material in certificate extensions to work around
-    // hardware limitations. Not understanding these extensions could lead to encrypting
-    // with the wrong protocol and violating security assumptions.
-    if cert
+pub(crate) fn identify_recipient(cert: &Certificate) -> Option<Recipient> {
+    let extensions = cert
         .cert
         .tbs_certificate
         .extensions
         .as_deref()
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    // If the certificate contains any unrecognised critical extensions, reject it: we
+    // don't know how to correctly use the identity. In particular, ignoring a hybrid
+    // public-key extension could cause us to use only its traditional component.
+    if extensions
         .iter()
         .any(|ext| ext.critical && !KNOWN_OIDS.contains(&ext.extn_id))
     {
         return None;
     }
 
-    mlkem768p256tag::Recipient::from_certificate(cert)
-        .map(|(recipient, dk_pq)| (Recipient::MlKem768P256Tag(Box::new(recipient)), Some(dk_pq)))
-        .or_else(|| {
-            p256tag::Recipient::from_certificate(cert).map(|pk| (Recipient::P256Tag(pk), None))
-        })
+    // The presence of the hybrid public-key extension selects the hybrid protocol. Do not
+    // fall back to P-256 if that extension is malformed or duplicated.
+    if extensions
+        .iter()
+        .any(|ext| ext.extn_id == mlkem768p256tag::storage::PUBLIC_KEY_EXTENSION_OID)
+    {
+        return mlkem768p256tag::Recipient::from_certificate(cert)
+            .map(|recipient| Recipient::MlKem768P256Tag(Box::new(recipient)));
+    }
+
+    p256tag::Recipient::from_certificate(cert).map(Recipient::P256Tag)
 }
 
 /// Best-effort classification of a stub without retaining a hardware connection.
 pub(crate) fn identify_stub(stub: &Stub) -> Option<Recipient> {
     let mut yubikey = open(Some(stub.serial)).ok()?;
     let cert = Certificate::read(&mut yubikey, SlotId::Retired(stub.slot)).ok()?;
-    let (recipient, _) = identify_recipient(&cert)?;
+    let recipient = checked_recipient(&mut yubikey, SlotId::Retired(stub.slot), &cert)?;
     (recipient.static_tag() == stub.tag).then_some(recipient)
 }
 
@@ -507,26 +586,28 @@ pub(crate) fn identify_stub(stub: &Stub) -> Option<Recipient> {
 /// corresponding recipient if the key is compatible with this plugin.
 pub(crate) fn list_slots(
     yubikey: &mut YubiKey,
-) -> Result<impl Iterator<Item = (Key, RetiredSlotId, Option<Recipient>)>, Error> {
-    Ok(Key::list(yubikey)?.into_iter().filter_map(|key| {
-        // We only use the retired slots.
-        match key.slot() {
-            SlotId::Retired(slot) => {
-                let recipient =
-                    identify_recipient(key.certificate()).map(|(recipient, _)| recipient);
-                Some((key, slot, recipient))
-            }
-            _ => None,
-        }
-    }))
+) -> Result<std::vec::IntoIter<(Key, RetiredSlotId, Option<Recipient>)>, Error> {
+    let keys = Key::list(yubikey)?;
+    let mut slots = Vec::new();
+    for key in keys {
+        let SlotId::Retired(slot) = key.slot() else {
+            continue;
+        };
+        let cert = key.certificate();
+        let recipient = checked_recipient(yubikey, SlotId::Retired(slot), cert);
+        slots.push((key, slot, recipient));
+    }
+    Ok(slots.into_iter())
 }
 
 /// Returns an iterator of keys that are compatible with this plugin.
 pub(crate) fn list_compatible(
     yubikey: &mut YubiKey,
-) -> Result<impl Iterator<Item = (Key, RetiredSlotId, Recipient)>, Error> {
-    list_slots(yubikey)
-        .map(|iter| iter.filter_map(|(key, slot, res)| res.map(|recipient| (key, slot, recipient))))
+) -> Result<std::vec::IntoIter<(Key, RetiredSlotId, Recipient)>, Error> {
+    Ok(list_slots(yubikey)?
+        .filter_map(|(key, slot, res)| res.map(|recipient| (key, slot, recipient)))
+        .collect::<Vec<_>>()
+        .into_iter())
 }
 
 /// A reference to an age key stored in a YubiKey.
@@ -708,23 +789,20 @@ impl Stub {
         };
 
         // Read the pubkey from the YubiKey slot and check it still matches.
-        let (cert, (pk, ml_kem_768_dk)) =
-            match Certificate::read(&mut yubikey, SlotId::Retired(self.slot))
-                .ok()
-                .and_then(|cert| {
-                    // Parse as the preferred recipient for each identity type.
-                    identify_recipient(&cert)
-                        .filter(|(recipient, _)| recipient.static_tag() == self.tag)
-                        .map(|r| (cert, r))
-                }) {
-                Some(pk) => pk,
-                None => {
-                    return Ok(Err(identity::Error::Identity {
-                        index: self.identity_index,
-                        message: fl!("plugin-err-yk-stub-mismatch"),
-                    }))
-                }
-            };
+        let (cert, pk) = match Certificate::read(&mut yubikey, SlotId::Retired(self.slot))
+            .ok()
+            .and_then(|cert| {
+                let recipient = checked_recipient(&mut yubikey, SlotId::Retired(self.slot), &cert)?;
+                (recipient.static_tag() == self.tag).then_some((cert, recipient))
+            }) {
+            Some(pk) => pk,
+            None => {
+                return Ok(Err(identity::Error::Identity {
+                    index: self.identity_index,
+                    message: fl!("plugin-err-yk-stub-mismatch"),
+                }))
+            }
+        };
 
         Ok(Ok(Some(Connection {
             yubikey,
@@ -732,7 +810,8 @@ impl Stub {
             pk,
             slot: self.slot,
             identity_index: self.identity_index,
-            ml_kem_768_dk,
+            ml_kem_768_dk: None,
+            hybrid_key_error: None,
             cached_metadata: None,
             last_touch: None,
         })))
@@ -746,6 +825,8 @@ pub(crate) struct Connection {
     slot: RetiredSlotId,
     identity_index: usize,
     ml_kem_768_dk: Option<mlkem768p256tag::PqPrivateKey>,
+    /// Why the ML-KEM private key could not be loaded, if that was attempted and failed.
+    hybrid_key_error: Option<String>,
     cached_metadata: Option<Metadata>,
     last_touch: Option<Instant>,
 }
@@ -760,8 +841,34 @@ impl Connection {
         Stub::new(self.yubikey.serial(), self.slot, &self.pk)
     }
 
-    pub(crate) fn ml_kem_768_dk(&self) -> Option<&mlkem768p256tag::PqPrivateKey> {
-        self.ml_kem_768_dk.as_ref()
+    pub(crate) fn ml_kem_768_dk(&mut self) -> Result<&mlkem768p256tag::PqPrivateKey, Error> {
+        if self.ml_kem_768_dk.is_none() {
+            let recipient = match &self.pk {
+                Recipient::MlKem768P256Tag(recipient) => recipient,
+                _ => return Err(Error::InvalidPivData),
+            };
+            match mlkem768p256tag::storage::load_private_key(
+                &mut self.yubikey,
+                SlotId::Retired(self.slot),
+                self.cert.subject_pki(),
+                recipient,
+                self.cached_metadata.as_ref().and_then(|m| m.pin_policy),
+            ) {
+                Ok(dk) => self.ml_kem_768_dk = Some(dk),
+                Err(e) => {
+                    // HPKE can only report that decapsulation failed, so keep the
+                    // reason for the plugin to report alongside the stanza.
+                    self.hybrid_key_error = e.hybrid_storage_message();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(self.ml_kem_768_dk.as_ref().unwrap())
+    }
+
+    /// Takes the reason that loading the ML-KEM private key failed, if it did.
+    pub(crate) fn take_hybrid_key_error(&mut self) -> Option<String> {
+        self.hybrid_key_error.take()
     }
 
     pub(crate) fn request_pin_if_necessary<E>(
@@ -770,16 +877,33 @@ impl Connection {
     ) -> io::Result<Result<(), identity::Error>> {
         // Check if we can skip requesting a PIN.
         if self.cached_metadata.is_none() {
-            self.cached_metadata =
-                match Metadata::extract(&mut self.yubikey, self.slot, &self.cert, true) {
-                    None => {
+            let Some(mut metadata) =
+                Metadata::extract(&mut self.yubikey, self.slot, &self.cert, true)
+            else {
+                return Ok(Err(identity::Error::Identity {
+                    index: self.identity_index,
+                    message: fl!("plugin-err-yk-invalid-pin-policy"),
+                }));
+            };
+            if matches!(self.pk, Recipient::MlKem768P256Tag(_)) {
+                // Resolve the policies before VERIFY and use them for both prompting and
+                // loading the seed. No metadata query should come between VERIFY and ECDH.
+                // Certificates describe policy but cannot authorize access.
+                match crate::util::slot_policies(
+                    &mut self.yubikey,
+                    SlotId::Retired(self.slot),
+                    (metadata.pin_policy, metadata.touch_policy),
+                ) {
+                    Ok(policies) => (metadata.pin_policy, metadata.touch_policy) = policies,
+                    Err(error) => {
                         return Ok(Err(identity::Error::Identity {
                             index: self.identity_index,
-                            message: fl!("plugin-err-yk-invalid-pin-policy"),
+                            message: format!("{:?}", Error::YubiKey(error)),
                         }))
                     }
-                    metadata => metadata,
-                };
+                }
+            }
+            self.cached_metadata = Some(metadata);
         }
         match self.cached_metadata.as_ref().and_then(|m| m.pin_policy) {
             Some(PinPolicy::Never) => return Ok(Ok(())),
@@ -871,9 +995,9 @@ impl Connection {
 mod tests {
     use std::cell::Cell;
 
-    use yubikey::{piv::RetiredSlotId, Serial};
+    use yubikey::{piv::AlgorithmId, piv::ManagementAlgorithmId, piv::RetiredSlotId, Serial};
 
-    use super::{open_with_agent_retry, Stub};
+    use super::{metadata_matches, open_with_agent_retry, Stub};
 
     fn sharing_violation() -> yubikey::Error {
         yubikey::Error::PcscError {
@@ -971,6 +1095,47 @@ mod tests {
         ));
         assert_eq!(attempts.get(), 2);
         assert_eq!(interrupts.get(), 1);
+    }
+
+    #[test]
+    fn only_a_bound_hybrid_entry_counts_as_a_seed() {
+        use super::has_hybrid_seed;
+        use crate::piv_data::SlotDataClassification::*;
+
+        assert!(has_hybrid_seed(Some(Bound {
+            has_hybrid_key: true
+        })));
+        for classification in [
+            None,
+            Some(Missing),
+            Some(StaleOrUnknown),
+            Some(Unusable),
+            Some(Bound {
+                has_hybrid_key: false,
+            }),
+        ] {
+            assert!(!has_hybrid_seed(classification), "{classification:?}");
+        }
+    }
+
+    #[test]
+    fn metadata_compare_rejects_firmware_mismatches() {
+        let expected = [1, 2, 3];
+        assert!(metadata_matches(
+            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+            Some(&expected),
+            &expected,
+        )
+        .unwrap());
+        assert!(
+            !metadata_matches(ManagementAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap()
+        );
+        assert!(!metadata_matches(
+            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+            Some(&[4, 5, 6]),
+            &expected,
+        )
+        .unwrap());
     }
 
     #[test]

@@ -19,10 +19,21 @@ pub enum Error {
     Build(der::Error),
     CustomManagementKey,
     Dialog(dialoguer::Error),
+    /// The slot's data object ID holds data that was not written for piv-data.
+    ForeignPivData,
+    /// The stored hybrid private key can't be unsealed, is malformed, or doesn't match
+    /// the public key in the slot's certificate.
+    HybridKeyInvalid,
+    /// The slot's data object has no hybrid private key for the slot's current key.
+    HybridKeyMissing,
+    /// Whether the hybrid private key is sealed doesn't agree with the slot's PIN policy.
+    HybridKeyPolicyMismatch,
     InvalidFlagCommand(String, String),
     InvalidFlagTui(String),
     InvalidIdentityType(String),
     InvalidPinPolicy(String),
+    /// The slot's data object is malformed.
+    InvalidPivData,
     InvalidSlot(u8),
     InvalidTouchPolicy(String),
     Io(io::Error),
@@ -31,13 +42,38 @@ pub enum Error {
     MultipleYubiKeys,
     NoEmptySlots(Serial),
     NoMatchingSerial(Serial),
+    PivDataWriteMismatch,
     PukLocked,
+    /// The sealing key can't be read from or stored in the Cardholder Iris Images object.
+    SealingKeyUnavailable,
     SlotHasNoIdentity(RetiredSlotId),
+    SlotHasNoCertificate(RetiredSlotId),
     SlotIsNotEmpty(RetiredSlotId),
     TimedOut,
+    /// The hybrid private key entry uses an entry type this version doesn't support.
+    UnsupportedPivDataEntry,
     UseListForSingleSlot,
     WrongPuk(u8),
     YubiKey(yubikey::Error),
+}
+
+impl Error {
+    /// Returns the message for an error about hybrid key storage.
+    ///
+    /// These errors can occur while decrypting as well as while generating an identity,
+    /// so their messages are also reported through the plugin protocol.
+    pub(crate) fn hybrid_storage_message(&self) -> Option<String> {
+        Some(match self {
+            Error::ForeignPivData => crate::fl!("err-foreign-piv-data"),
+            Error::HybridKeyInvalid => crate::fl!("err-hybrid-key-invalid"),
+            Error::HybridKeyMissing => crate::fl!("err-hybrid-key-missing"),
+            Error::HybridKeyPolicyMismatch => crate::fl!("err-hybrid-key-policy-mismatch"),
+            Error::InvalidPivData => crate::fl!("err-invalid-piv-data"),
+            Error::SealingKeyUnavailable => crate::fl!("err-sealing-key-unavailable"),
+            Error::UnsupportedPivDataEntry => crate::fl!("err-unsupported-piv-data-entry"),
+            _ => return None,
+        })
+    }
 }
 
 impl From<dialoguer::Error> for Error {
@@ -97,6 +133,18 @@ impl fmt::Debug for Error {
                 policy = s.as_str(),
                 expected = "always, once, never",
             )?,
+            Error::ForeignPivData
+            | Error::HybridKeyInvalid
+            | Error::HybridKeyMissing
+            | Error::HybridKeyPolicyMismatch
+            | Error::InvalidPivData
+            | Error::SealingKeyUnavailable
+            | Error::UnsupportedPivDataEntry => writeln!(
+                f,
+                "{}",
+                self.hybrid_storage_message()
+                    .expect("every hybrid storage error has a message")
+            )?,
             Error::InvalidSlot(slot) => wlnfl!(f, "err-invalid-slot", slot = slot)?,
             Error::InvalidTouchPolicy(s) => wlnfl!(
                 f,
@@ -124,9 +172,13 @@ impl fmt::Debug for Error {
             Error::NoMatchingSerial(serial) => {
                 wlnfl!(f, "err-no-matching-serial", serial = serial.to_string())?
             }
+            Error::PivDataWriteMismatch => wlnfl!(f, "err-piv-data-write-mismatch")?,
             Error::PukLocked => wlnfl!(f, "err-yk-pin-locked", pin_kind = "PUK")?,
             Error::SlotHasNoIdentity(slot) => {
                 wlnfl!(f, "err-slot-has-no-identity", slot = slot_to_ui(slot))?
+            }
+            Error::SlotHasNoCertificate(slot) => {
+                wlnfl!(f, "err-slot-has-no-certificate", slot = slot_to_ui(slot))?
             }
             Error::SlotIsNotEmpty(slot) => {
                 wlnfl!(f, "err-slot-is-not-empty", slot = slot_to_ui(slot))?

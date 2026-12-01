@@ -1,6 +1,5 @@
 use p256::pkcs8::EncodePublicKey;
 use x509_cert::{
-    certificate::{TbsCertificate, Version},
     der::{
         asn1::{BitString, OctetString},
         referenced::OwnedToRef,
@@ -8,12 +7,12 @@ use x509_cert::{
     },
     ext::{AsExtension, Extension},
     serial_number::SerialNumber,
-    spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned},
+    spki::SubjectPublicKeyInfoOwned,
     time::{Time, Validity},
 };
 use yubikey::{Certificate, PinPolicy, TouchPolicy};
 
-use super::{subject, RawExtension};
+use super::subject;
 use crate::{
     key::identify_recipient,
     native::mlkem768p256tag,
@@ -26,72 +25,100 @@ fn certificate(extensions: Vec<Extension>) -> Certificate {
         .public_key()
         .to_public_key_der()
         .unwrap();
-    let algorithm = AlgorithmIdentifierOwned {
-        oid: "1.2.840.10045.4.3.2".parse().unwrap(),
-        parameters: None,
-    };
     let subject = subject("test, name+✨").unwrap();
-    Certificate {
-        cert: x509_cert::Certificate {
-            tbs_certificate: TbsCertificate {
-                version: Version::V3,
-                serial_number: SerialNumber::new(&[1]).unwrap(),
-                signature: algorithm.clone(),
-                issuer: subject.clone(),
-                validity: Validity {
-                    not_before: Time::try_from(
-                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
-                    )
-                    .unwrap(),
-                    not_after: Time::INFINITY,
-                },
-                subject,
-                subject_public_key_info: SubjectPublicKeyInfoOwned::from_der(public.as_bytes())
-                    .unwrap(),
-                issuer_unique_id: None,
-                subject_unique_id: None,
-                extensions: Some(extensions),
-            },
-            signature_algorithm: algorithm,
-            signature: BitString::from_bytes(&[]).unwrap(),
+    super::unsigned(
+        SerialNumber::new(&[1]).unwrap(),
+        Validity {
+            not_before: Time::try_from(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            )
+            .unwrap(),
+            not_after: Time::INFINITY,
         },
+        subject,
+        SubjectPublicKeyInfoOwned::from_der(public.as_bytes()).unwrap(),
+        extensions,
+    )
+}
+
+fn hybrid_extension(recipient: &mlkem768p256tag::Recipient, critical: bool) -> Extension {
+    Extension {
+        extn_id: mlkem768p256tag::storage::PUBLIC_KEY_EXTENSION_OID,
+        critical,
+        extn_value: OctetString::new(mlkem768p256tag::storage::public_key_der(recipient)).unwrap(),
     }
 }
 
-#[test]
-fn hybrid_seed_extension_survives_new_certificate_api() {
-    let seed = [7; 64];
-    let extension = mlkem768p256tag::encode_ml_kem_768_seed(&seed);
-    let encoded = RawExtension(&extension)
-        .to_extension(&subject("test").unwrap(), &[])
+fn public_hybrid_recipient() -> mlkem768p256tag::Recipient {
+    let public = p256::SecretKey::from_slice(&[1; 32])
+        .unwrap()
+        .public_key()
+        .to_public_key_der()
         .unwrap();
-    assert_eq!(encoded, extension);
-    assert_eq!(
-        extension.extn_value.as_bytes(),
-        [&[0x04, 0x40][..], &seed].concat()
-    );
-    let cert = certificate(vec![extension]);
-    let der = cert.cert.to_der().unwrap();
-    let cert = Certificate::from_bytes(der).unwrap();
-    assert_eq!(
-        mlkem768p256tag::extract_ml_kem_768_seed(&cert).unwrap(),
-        seed
-    );
-    let (recipient, _) = mlkem768p256tag::Recipient::from_certificate(&cert).unwrap();
-    let (_, ek) = mlkem768p256tag::expand_pq_key(&seed);
-    let expected = mlkem768p256tag::Recipient::from_spki(
-        cert.cert
-            .tbs_certificate
-            .subject_public_key_info
-            .owned_to_ref(),
-        ek,
-    )
-    .unwrap();
-    assert_eq!(recipient, expected);
+    let spki = SubjectPublicKeyInfoOwned::from_der(public.as_bytes()).unwrap();
+    let (_, encapsulation_key) = mlkem768p256tag::expand_pq_key(&[7; 64]);
+    mlkem768p256tag::Recipient::from_spki(spki.owned_to_ref(), encapsulation_key).unwrap()
+}
+
+#[test]
+fn public_hybrid_extension_is_parsed_without_private_key_material() {
+    let expected = public_hybrid_recipient();
+    let cert = certificate(vec![hybrid_extension(&expected, true)]);
+    let parsed = mlkem768p256tag::Recipient::from_certificate(&cert).unwrap();
+    assert_eq!(parsed, expected);
     assert!(matches!(
         identify_recipient(&cert),
-        Some((crate::Recipient::MlKem768P256Tag(_), Some(_)))
+        Some(crate::Recipient::MlKem768P256Tag(recipient)) if *recipient == expected
     ));
+}
+
+#[test]
+fn noncritical_hybrid_extension_is_rejected_without_p256_fallback() {
+    let recipient = public_hybrid_recipient();
+    let cert = certificate(vec![hybrid_extension(&recipient, false)]);
+    assert!(identify_recipient(&cert).is_none());
+}
+
+#[test]
+fn duplicate_hybrid_extensions_are_rejected_without_p256_fallback() {
+    let recipient = public_hybrid_recipient();
+    let extension = hybrid_extension(&recipient, true);
+    let cert = certificate(vec![extension.clone(), extension]);
+    assert!(identify_recipient(&cert).is_none());
+}
+
+#[test]
+fn malformed_hybrid_extension_is_rejected_without_p256_fallback() {
+    let extension = Extension {
+        extn_id: mlkem768p256tag::storage::PUBLIC_KEY_EXTENSION_OID,
+        critical: true,
+        extn_value: OctetString::new(vec![]).unwrap(),
+    };
+    assert!(identify_recipient(&certificate(vec![extension])).is_none());
+}
+
+#[test]
+fn legacy_seed_extension_is_rejected() {
+    let extension = Extension {
+        extn_id: "1.3.6.1.4.1.64829.1.1".parse().unwrap(),
+        critical: true,
+        extn_value: OctetString::new(vec![0x04, 0x40]).unwrap(),
+    };
+    assert!(identify_recipient(&certificate(vec![extension])).is_none());
+}
+
+#[test]
+fn unsigned_certificate_uses_rfc_9925_signature_and_roundtrips_der() {
+    let cert = certificate(vec![]);
+    let algorithm = &cert.cert.tbs_certificate.signature;
+    assert_eq!(algorithm.oid, "1.3.6.1.5.5.7.6.36".parse().unwrap());
+    assert!(algorithm.parameters.is_none());
+    assert_eq!(&cert.cert.signature_algorithm, algorithm);
+    assert!(cert.cert.signature.as_bytes().unwrap().is_empty());
+
+    let der = cert.cert.to_der().unwrap();
+    let decoded = Certificate::from_bytes(der.clone()).unwrap();
+    assert_eq!(decoded.cert.to_der().unwrap(), der);
 }
 
 #[test]
@@ -113,7 +140,10 @@ fn p256tag_certificates_require_uncompressed_public_keys() {
     assert!(crate::native::p256tag::Recipient::from_certificate(&cert).is_some());
     assert!(identify_recipient(&cert).is_some());
 
-    cert.cert.tbs_certificate.subject_public_key_info.subject_public_key =
+    cert.cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key =
         BitString::from_bytes(point.to_encoded_point(true).as_bytes()).unwrap();
     assert!(crate::native::p256tag::Recipient::from_certificate(&cert).is_none());
     assert!(identify_recipient(&cert).is_none());
@@ -182,22 +212,16 @@ fn subject_metadata_accepts_released_directory_string_variants() {
 fn unsupported_subject_strings_preserve_metadata_fallbacks() {
     use x509_cert::der::Tag;
 
-    let cert = certificate_with_subject_string_tags([
-        Tag::OctetString,
-        Tag::Utf8String,
-        Tag::Utf8String,
-    ]);
+    let cert =
+        certificate_with_subject_string_tags([Tag::OctetString, Tag::Utf8String, Tag::Utf8String]);
     assert!(util::extract_name_and_version(&cert.cert, false).is_none());
     assert_eq!(
         util::extract_name_and_version(&cert.cert, true),
         Some((cert.cert.tbs_certificate.subject.to_string(), None))
     );
 
-    let cert = certificate_with_subject_string_tags([
-        Tag::Utf8String,
-        Tag::OctetString,
-        Tag::OctetString,
-    ]);
+    let cert =
+        certificate_with_subject_string_tags([Tag::Utf8String, Tag::OctetString, Tag::OctetString]);
     assert_eq!(
         util::extract_name_and_version(&cert.cert, false),
         Some((String::new(), Some(String::new())))
@@ -215,6 +239,43 @@ fn unknown_policy_bytes_are_handled_independently() {
         assert_eq!((decoded.pin, decoded.touch), (pin, touch));
     }
     assert!(UsagePolicies::from_der(&[0x04]).is_err());
+}
+
+#[test]
+fn external_slot_policies_come_from_attestation_not_the_slot_certificate() {
+    use crate::util::Metadata;
+    use yubikey::{piv::RetiredSlotId, Serial};
+
+    let make_cert = |pin, touch| {
+        let extension = UsagePolicies { pin, touch }
+            .to_extension(&subject("test").unwrap(), &[])
+            .unwrap();
+        certificate(vec![extension])
+    };
+    let mut slot_cert = make_cert(PinPolicy::Never, TouchPolicy::Never);
+    let serial = Serial(1);
+    let slot = RetiredSlotId::R1;
+    let metadata = Metadata::extract_with_attestation(serial, slot, &slot_cert, true, || {
+        panic!("plugin-generated keys should not require attestation")
+    })
+    .unwrap();
+    assert_eq!(
+        (metadata.pin_policy, metadata.touch_policy),
+        (Some(PinPolicy::Never), Some(TouchPolicy::Never))
+    );
+
+    slot_cert.cert.tbs_certificate.subject = "CN=external".parse().unwrap();
+    let attested = make_cert(PinPolicy::Always, TouchPolicy::Cached);
+    let metadata =
+        Metadata::extract_with_attestation(serial, slot, &slot_cert, true, || Some(attested.cert))
+            .unwrap();
+    assert_eq!(
+        (metadata.pin_policy, metadata.touch_policy),
+        (Some(PinPolicy::Always), Some(TouchPolicy::Cached))
+    );
+    let metadata =
+        Metadata::extract_with_attestation(serial, slot, &slot_cert, true, || None).unwrap();
+    assert_eq!((metadata.pin_policy, metadata.touch_policy), (None, None));
 }
 
 #[test]

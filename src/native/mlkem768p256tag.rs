@@ -11,11 +11,7 @@ use ml_kem::{KemCore, MlKem768, MlKem768Params};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use rand::rngs::OsRng;
 use typenum::Unsigned;
-use x509_cert::{
-    der::{asn1::OctetString, oid::ObjectIdentifier, Decode, Encode},
-    ext::Extension,
-    spki::SubjectPublicKeyInfoRef,
-};
+use x509_cert::spki::SubjectPublicKeyInfoRef;
 use yubikey::Certificate;
 
 use crate::{
@@ -26,23 +22,13 @@ use crate::{
 };
 
 mod kem;
+pub(crate) mod storage;
 
 pub(crate) const PLUGIN_NAME: &str = "tagpq";
 const RECIPIENT_PREFIX: bech32::Hrp = bech32::Hrp::parse_unchecked("age1tagpq");
 
 const MLKEM768P256TAG_RECIPIENT_TAG: &str = "mlkem768p256tag";
 const MLKEM768P256TAG_SALT: &str = "age-encryption.org/mlkem768p256tag";
-
-/// A 64-byte ML-KEM 768 seed, encoded as a DER Octet String in an X.509v3 critical
-/// extension.
-///
-/// YubiKeys don't yet support ML-KEM internally, but we want the physical YubiKey to be
-/// the only thing a user needs in order to decrypt age ciphertexts. We therefore need to
-/// store the ML-KEM 768 seed somewhere in the YubiKey's publicly-reachable data. The only
-/// place we can store arbitrary slot-specific data is in the slot's certificate, so we
-/// use a custom extension.
-pub(crate) const ML_KEM_768_SEED_EXTENSION_OID: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.64829.1.1");
 
 type Kem = kem::MlKem768P256;
 pub(crate) type PqPrivateKey = ml_kem::kem::DecapsulationKey<MlKem768Params>;
@@ -64,37 +50,6 @@ pub(crate) fn expand_pq_key(
     z.zeroize();
 
     (dk_pq, ek_pq)
-}
-
-pub(crate) fn encode_ml_kem_768_seed(dk_seed: &[u8; 64]) -> Extension {
-    let value = OctetString::new(dk_seed.as_slice())
-        .expect("valid")
-        .to_der()
-        .expect("valid");
-    Extension {
-        extn_id: ML_KEM_768_SEED_EXTENSION_OID,
-        critical: true,
-        extn_value: OctetString::new(value).expect("valid"),
-    }
-}
-
-pub(crate) fn extract_ml_kem_768_seed(cert: &Certificate) -> Option<[u8; 64]> {
-    let mut extensions = cert
-        .cert
-        .tbs_certificate
-        .extensions
-        .as_ref()?
-        .iter()
-        .filter(|ext| ext.extn_id == ML_KEM_768_SEED_EXTENSION_OID);
-    let ext = extensions.next()?;
-    if extensions.next().is_some() {
-        return None;
-    }
-    OctetString::from_der(ext.extn_value.as_bytes())
-        .ok()?
-        .as_bytes()
-        .try_into()
-        .ok()
 }
 
 /// The non-hybrid tagged age recipient type, designed for hardware keys where decryption
@@ -125,15 +80,22 @@ impl Recipient {
             .map(Self)
     }
 
-    pub(crate) fn from_certificate(
-        cert: &Certificate,
-    ) -> Option<(Self, <MlKem768 as KemCore>::DecapsulationKey)> {
-        if let Some(dk_seed) = extract_ml_kem_768_seed(cert) {
-            let (dk_pq, ek_pq) = expand_pq_key(&dk_seed);
-            Self::from_spki(cert.subject_pki(), ek_pq).map(|r| (r, dk_pq))
-        } else {
-            None
+    pub(crate) fn from_certificate(cert: &Certificate) -> Option<Self> {
+        let mut extensions = cert
+            .cert
+            .tbs_certificate
+            .extensions
+            .as_ref()?
+            .iter()
+            .filter(|ext| ext.extn_id == storage::PUBLIC_KEY_EXTENSION_OID);
+        let extension = extensions.next()?;
+        if !extension.critical || extensions.next().is_some() {
+            return None;
         }
+        Self::from_spki(
+            cert.subject_pki(),
+            storage::public_key(extension.extn_value.as_bytes())?,
+        )
     }
 
     pub(crate) fn from_spki(

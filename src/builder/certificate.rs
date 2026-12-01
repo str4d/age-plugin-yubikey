@@ -5,7 +5,7 @@ use x509_cert::{
         asn1::{Any, Utf8StringRef},
         oid::db::rfc4519::{COMMON_NAME, ORGANIZATIONAL_UNIT_NAME, ORGANIZATION_NAME},
     },
-    ext::{AsExtension, Extension},
+    ext::Extension,
     name::{Name, RelativeDistinguishedName},
 };
 
@@ -28,29 +28,36 @@ pub(super) fn subject(name: &str) -> der::Result<Name> {
     .map(Name::from)
 }
 
-// yubikey 0.8's certificate builder only exposes typed extensions. Preserve the
-// already-encoded bytes of an extension without wrapping them in another value.
-pub(super) struct RawExtension<'a>(pub(super) &'a Extension);
-
-impl der::oid::AssociatedOid for RawExtension<'_> {
-    const OID: der::oid::ObjectIdentifier = super::mlkem768p256tag::ML_KEM_768_SEED_EXTENSION_OID;
-}
-
-impl der::Encode for RawExtension<'_> {
-    fn encoded_len(&self) -> der::Result<der::Length> {
-        self.0.extn_value.as_bytes().len().try_into()
-    }
-    fn encode(&self, writer: &mut impl der::Writer) -> der::Result<()> {
-        writer.write(self.0.extn_value.as_bytes())
-    }
-}
-
-impl AsExtension for RawExtension<'_> {
-    fn critical(&self, _: &Name, _: &[Extension]) -> bool {
-        self.0.critical
-    }
-    fn to_extension(&self, _: &Name, _: &[Extension]) -> der::Result<Extension> {
-        Ok(self.0.clone())
+/// RFC 9925 unsigned certificate: it advertises public keys, not an issuer's
+/// attestation. Readers do not validate a certification path for PIV identities.
+pub(super) fn unsigned(
+    serial_number: x509_cert::serial_number::SerialNumber,
+    validity: x509_cert::time::Validity,
+    subject: Name,
+    subject_public_key_info: x509_cert::spki::SubjectPublicKeyInfoOwned,
+    extensions: Vec<Extension>,
+) -> yubikey::Certificate {
+    let algorithm = x509_cert::spki::AlgorithmIdentifierOwned {
+        oid: der::oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.6.36"),
+        parameters: None,
+    };
+    yubikey::Certificate {
+        cert: x509_cert::Certificate {
+            tbs_certificate: x509_cert::TbsCertificate {
+                version: x509_cert::Version::V3,
+                serial_number,
+                signature: algorithm.clone(),
+                issuer: subject.clone(),
+                validity,
+                subject,
+                subject_public_key_info,
+                issuer_unique_id: None,
+                subject_unique_id: None,
+                extensions: Some(extensions),
+            },
+            signature_algorithm: algorithm,
+            signature: der::asn1::BitString::from_bytes(&[]).expect("valid empty signature"),
+        },
     }
 }
 

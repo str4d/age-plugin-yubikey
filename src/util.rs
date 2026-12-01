@@ -40,6 +40,57 @@ pub(crate) struct UsagePolicies {
     pub(crate) touch: TouchPolicy,
 }
 
+type PolicyPair = (Option<PinPolicy>, Option<TouchPolicy>);
+
+impl UsagePolicies {
+    fn from_certificate(cert: &x509_cert::Certificate) -> Option<Self> {
+        // We store the PIN and touch policies for identities in their certificates
+        // using the same certificate extension as PIV attestations.
+        // https://developers.yubico.com/PIV/Introduction/PIV_attestation.html
+        cert.tbs_certificate
+            // TODO: https://github.com/RustCrypto/formats/issues/1491
+            .get::<Self>()
+            .ok()
+            .flatten()
+            .map(|(_, policies)| policies)
+    }
+
+    fn concrete(self) -> PolicyPair {
+        (
+            Some(self.pin).filter(|p| *p != PinPolicy::Default),
+            Some(self.touch).filter(|p| *p != TouchPolicy::Default),
+        )
+    }
+}
+
+/// Prefer concrete policies reported by the slot. If firmware doesn't provide them,
+/// use the policies recorded in the certificate (or just set during generation).
+/// Communication and parsing errors are not evidence that a PIN is unnecessary.
+pub(crate) fn slot_policies(
+    yubikey: &mut YubiKey,
+    slot: SlotId,
+    fallback: PolicyPair,
+) -> yubikey::Result<PolicyPair> {
+    resolve_slot_policies(
+        yubikey::piv::metadata(yubikey, slot).map(|m| m.policy),
+        fallback,
+    )
+}
+
+fn resolve_slot_policies(
+    reported: yubikey::Result<Option<(PinPolicy, TouchPolicy)>>,
+    fallback: PolicyPair,
+) -> yubikey::Result<PolicyPair> {
+    match reported {
+        Ok(Some((pin, touch))) => {
+            let (pin, touch) = (UsagePolicies { pin, touch }).concrete();
+            Ok((pin.or(fallback.0), touch.or(fallback.1)))
+        }
+        Ok(None) | Err(yubikey::Error::NotSupported) => Ok(fallback),
+        Err(e) => Err(e),
+    }
+}
+
 impl AssociatedOid for UsagePolicies {
     const OID: ObjectIdentifier = POLICY_EXTENSION_OID;
 }
@@ -215,52 +266,36 @@ impl Metadata {
         cert: &Certificate,
         all: bool,
     ) -> Option<Self> {
-        // We store the PIN and touch policies for identities in their certificates
-        // using the same certificate extension as PIV attestations.
-        // https://developers.yubico.com/PIV/Introduction/PIV_attestation.html
-        let policies = |c: &x509_cert::Certificate| {
-            c.tbs_certificate
-                // TODO: https://github.com/RustCrypto/formats/issues/1491
-                .get::<UsagePolicies>()
-                .ok()
-                .flatten()
-                .map(|(_critical, policies)| {
-                    // We should only ever see one of the three concrete values for either
-                    // policy, but handle unknown values just in case.
-                    (
-                        match policies.pin {
-                            PinPolicy::Default => None,
-                            p => Some(p),
-                        },
-                        match policies.touch {
-                            TouchPolicy::Default => None,
-                            p => Some(p),
-                        },
-                    )
-                })
-                .unwrap_or((None, None))
-        };
+        Self::extract_with_attestation(yubikey.serial(), slot, cert, all, || {
+            let buf = yubikey::piv::attest(yubikey, SlotId::Retired(slot)).ok()?;
+            x509_cert::Certificate::from_der(&buf).ok()
+        })
+    }
 
+    pub(crate) fn extract_with_attestation(
+        serial: Serial,
+        slot: RetiredSlotId,
+        cert: &Certificate,
+        all: bool,
+        attest: impl FnOnce() -> Option<x509_cert::Certificate>,
+    ) -> Option<Self> {
         extract_name_and_version(&cert.cert, all)
             .map(|(name, version)| {
-                let (pin_policy, touch_policy) = if version.is_some() {
-                    policies(&cert.cert)
+                // Only plugin-generated certificates record the policy we set. For
+                // external keys, read the extension from the YubiKey's attestation instead.
+                let policies = if version.is_some() {
+                    UsagePolicies::from_certificate(&cert.cert)
                 } else {
                     // We can extract the PIN and touch policies via an attestation. This
                     // is slow, but the user has asked for all compatible keys, so...
-                    yubikey::piv::attest(yubikey, SlotId::Retired(slot))
-                        .ok()
-                        .and_then(|buf| {
-                            x509_cert::Certificate::from_der(&buf)
-                                .map(|c| policies(&c))
-                                .ok()
-                        })
-                        .unwrap_or((None, None))
+                    attest().as_ref().and_then(UsagePolicies::from_certificate)
                 };
+                let (pin_policy, touch_policy) =
+                    policies.map(UsagePolicies::concrete).unwrap_or_default();
                 (name, version, pin_policy, touch_policy)
             })
             .map(|(name, version, pin_policy, touch_policy)| Metadata {
-                serial: yubikey.serial(),
+                serial,
                 slot,
                 name,
                 version,
@@ -346,4 +381,52 @@ pub(crate) fn base64_arg<A: AsRef<[u8]>, B: AsMut<[u8]>>(arg: &A, mut buf: B) ->
         .decode_slice_unchecked(arg, buf.as_mut())
         .ok()
         .and_then(|len| (len == buf.as_mut().len()).then_some(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_slot_policy_uses_certificate_extension() {
+        let certificate = UsagePolicies::from_der(&[1, 3]).unwrap().concrete();
+        for reported in [Err(yubikey::Error::NotSupported), Ok(None)] {
+            assert_eq!(
+                resolve_slot_policies(reported, certificate).unwrap(),
+                (Some(PinPolicy::Never), Some(TouchPolicy::Cached))
+            );
+        }
+        assert_eq!(
+            resolve_slot_policies(Ok(None), (None, None)).unwrap(),
+            (None, None)
+        );
+        assert!(matches!(
+            resolve_slot_policies(Err(yubikey::Error::ParseError), certificate),
+            Err(yubikey::Error::ParseError)
+        ));
+    }
+
+    #[test]
+    fn reported_policy_takes_precedence_per_field() {
+        let certificate = (Some(PinPolicy::Never), Some(TouchPolicy::Cached));
+        for (reported, expected) in [
+            (
+                (PinPolicy::Always, TouchPolicy::Never),
+                (Some(PinPolicy::Always), Some(TouchPolicy::Never)),
+            ),
+            (
+                (PinPolicy::Default, TouchPolicy::Always),
+                (Some(PinPolicy::Never), Some(TouchPolicy::Always)),
+            ),
+            (
+                (PinPolicy::Once, TouchPolicy::Default),
+                (Some(PinPolicy::Once), Some(TouchPolicy::Cached)),
+            ),
+        ] {
+            assert_eq!(
+                resolve_slot_policies(Ok(Some(reported)), certificate).unwrap(),
+                expected
+            );
+        }
+    }
 }

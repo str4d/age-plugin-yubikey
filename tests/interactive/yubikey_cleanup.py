@@ -2,8 +2,7 @@
 import hashlib
 import re
 import subprocess
-
-from yubikey_provision import KEY_DELETE_VERSION, preflight, ykman
+from yubikey_provision import KEY_DELETE_VERSION, preflight, read_slot_data, slot_data_oid, ykman
 from yubikey_protocol import check
 
 
@@ -11,6 +10,10 @@ def _der(serial, kind, slot, timeout):
     p = ykman(['-d', serial, 'piv', kind, 'export', '-F', 'der', f'{0x81 + slot:02X}', '-'], timeout)
     check(p.returncode == 0 and p.stdout, f'cannot verify {kind} in slot {slot}')
     return p.stdout
+
+
+def read_cert_der(serial, slot, timeout):
+    return _der(serial, 'certificates', slot, timeout)
 
 
 def openssl(args, data, timeout):
@@ -38,7 +41,9 @@ def owned_snapshot(serial, slot, name, timeout, version):
         spki = openssl(['pkey', '-pubin', '-outform', 'DER'], pem, timeout)
         check(spki == _der(serial, 'keys', slot, timeout),
               f'slot {slot}: hardware public key and test certificate disagree')
-    return hashlib.sha256(cert).digest()
+    data = read_slot_data(serial, slot, timeout)
+    return (hashlib.sha256(cert).digest(),
+            None if data is None else hashlib.sha256(data).digest())
 
 
 def authenticated_ykman(serial, args, pin, timeout):
@@ -46,7 +51,6 @@ def authenticated_ykman(serial, args, pin, timeout):
     child = pexpect.spawn('ykman', ['-d', serial, 'piv', *args], encoding='utf-8',
                           echo=False, timeout=timeout)
     try:
-        # ykman 5.9.x _prompt_pin uses click.prompt("Enter PIN"). Never answer a retry.
         child.expect_exact('Enter PIN:')
         child.sendline(pin)
         child.expect(pexpect.EOF)
@@ -58,14 +62,26 @@ def authenticated_ykman(serial, args, pin, timeout):
         child.close(force=True)
 
 
-def cleanup_owned(serial, slot, name, fingerprint, pin, timeout, version):
+def remove_owned_slot_data(serial, slot, name, snapshot, pin, timeout, version):
     current = owned_snapshot(serial, slot, name, timeout, version)
-    check(current == fingerprint, f'slot {slot} changed; refusing cleanup')
+    check(current == snapshot, f'slot {slot} changed; refusing data-object cleanup')
+    check(snapshot[1] is not None, f'slot {slot} has no owned data object')
+    # ykman 5.9.x has no objects delete command. Importing /dev/null writes an
+    # empty value. Verify that the token now reports the object as absent.
+    authenticated_ykman(serial, ['objects', 'import', slot_data_oid(slot), '/dev/null'], pin, timeout)
+    check(read_slot_data(serial, slot, timeout) is None,
+          f'slot {slot}: data object was not cleared')
+
+
+def cleanup_owned(serial, slot, name, snapshot, pin, timeout, version):
+    current = owned_snapshot(serial, slot, name, timeout, version)
+    check(current == snapshot, f'slot {slot} changed; refusing cleanup')
+    if snapshot[1] is not None:
+        remove_owned_slot_data(serial, slot, name, snapshot, pin, timeout, version)
     address = f'{0x81 + slot:02X}'
     if version >= KEY_DELETE_VERSION:
         authenticated_ykman(serial, ['keys', 'delete', address], pin, timeout)
-        # If key deletion fails, retain the certificate rather than hiding the slot.
-        check(hashlib.sha256(_der(serial, 'certificates', slot, timeout)).digest() == fingerprint,
+        check(hashlib.sha256(_der(serial, 'certificates', slot, timeout)).digest() == snapshot[0],
               f'slot {slot}: certificate changed during cleanup')
     authenticated_ykman(serial, ['certificates', 'delete', '--no-update-chuid', address], pin, timeout)
     preflight(serial, [slot], timeout, version)

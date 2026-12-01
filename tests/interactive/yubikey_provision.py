@@ -30,9 +30,24 @@ def preflight_device(serial, timeout):
     return tuple(map(int, version.groups()))
 
 
+def slot_data_oid(slot):
+    check(1 <= slot <= 20, "invalid retired slot")
+    # C2SP uses the PIV slot identifier (82..95 hex), not the CLI number (1..20).
+    return f"{0x5FA100 | (0x81 + slot):06X}"
+
+
+def read_slot_data(serial, slot, timeout):
+    oid = slot_data_oid(slot)
+    result = ykman(["-d", serial, "piv", "objects", "export", oid, "-"], timeout)
+    if result.returncode == 0:
+        return result.stdout
+    if result.returncode == 1 and not result.stdout and result.stderr.strip() == b"ERROR: No data found.":
+        return None
+    check(False, f"cannot read data object for slot {slot}")
+
+
 def has_certificate_object(serial, slot, timeout):
     check(1 <= slot <= 20, "invalid retired slot")
-    # Read the raw PIV object: success (even zero bytes or malformed DER) is NOT absence.
     oid = f"{0x5FC10C + slot:06X}"
     result = ykman(["-d", serial, "piv", "objects", "export", oid, "-"], timeout)
     if result.returncode == 0:
@@ -44,6 +59,10 @@ def has_certificate_object(serial, slot, timeout):
 
 def preflight(serial, slots, timeout, version):
     for slot in slots:
+        # Any extant disposable-slot object is foreign/unknown until explicitly
+        # adopted by a successful generation; never overwrite it implicitly.
+        check(read_slot_data(serial, slot, timeout) is None,
+              f"slot {slot} has a data object; refusing to use it")
         check(not has_certificate_object(serial, slot, timeout),
               f"slot {slot} has a certificate object; refusing to use it")
         if version >= KEY_DELETE_VERSION:
@@ -61,8 +80,6 @@ def first_free_slot(serial, allowed, timeout, version):
                 return None
             preflight(serial, [slot], timeout, version)
             return slot
-        # A malformed earlier certificate might be skipped by the plugin or make
-        # Key::list fail. Do not authorize implicit selection past an unreadable one.
         cert = ykman(["-d", serial, "piv", "certificates", "export", f"{0x81 + slot:02X}", "-"], timeout)
         if cert.returncode or not cert.stdout.startswith(b"-----BEGIN CERTIFICATE-----"):
             return None
@@ -72,7 +89,6 @@ def first_free_slot(serial, allowed, timeout, version):
 def generate(binary, serial, slot, name, pin_policy, touch_policy, pin, timeout, *,
              version, replace_test_key=False, first_free=False, identity_type=None):
     import pexpect
-
     if first_free:
         check(not replace_test_key and first_free_slot(serial, [slot], timeout, version) == slot,
               "first available slot changed; refusing implicit selection")
@@ -97,7 +113,7 @@ def generate(binary, serial, slot, name, pin_policy, touch_policy, pin, timeout,
         child.expect_exact(prompt + " (default is 123456):")
         child.sendline(pin)
         stage = 'after the management PIN'
-        if pin_policy == "always":
+        if pin_policy == "always" and identity_type == "tag":
             stage = 'waiting for the certificate-signing PIN prompt'
             child.expect_exact(prompt + ":")
             child.sendline(pin)

@@ -90,10 +90,6 @@ def generate_tui(binary, serial, slot, name, pin_policy, touch_policy, pin, time
             prompt = f"Enter PIN for YubiKey with serial {serial}"
             p.expect_exact(prompt + " (default is 123456):")
             p.sendline(pin)
-            filename_prompt = "File name to write this identity to"
-            if p.expect_exact([filename_prompt, prompt + ":"]) == 1:
-                check(pin_policy == "always", "unexpected second PIN request")
-                p.sendline(pin)
-                p.expect_exact(filename_prompt)
+            p.expect_exact("File name to write this identity to")
             p.send("identity.txt\r")
         return (Path(tmp) / "identity.txt").read_text(encoding="utf-8")

@@ -298,7 +298,9 @@ impl IdentityPluginV1 for IdentityPlugin {
                             .error(identity::Error::Stanza {
                                 file_index,
                                 stanza_index,
-                                message: fl!("plugin-err-decryption-failed"),
+                                message: conn
+                                    .take_hybrid_key_error()
+                                    .unwrap_or_else(|| fl!("plugin-err-decryption-failed")),
                             })?
                             .unwrap(),
                     }
