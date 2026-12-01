@@ -526,7 +526,7 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
             eprintln!();
             eprintln!("{}", fl!("mgr-changing-mgmt-key"));
             eprint!("... ");
-            mgm_key.set_protected(yubikey).map_err(|e| {
+            mgm_key.set_protected(yubikey).inspect_err(|_| {
                 eprintln!(
                     "{}",
                     fl!(
@@ -534,7 +534,6 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
                         management_key = hex::encode(mgm_key.as_ref()),
                     )
                 );
-                e
             })?;
             eprintln!("{}", fl!("mgr-changing-mgmt-key-success"));
         }

@@ -1,5 +1,4 @@
 use std::fmt;
-use std::iter;
 
 use base64::{prelude::BASE64_STANDARD_NO_PAD, Engine};
 use p256::pkcs8::{AssociatedOid, ObjectIdentifier};
@@ -173,8 +172,7 @@ pub(crate) fn touch_policy_to_str(policy: Option<TouchPolicy>) -> String {
 
 const MODHEX: &str = "cbdefghijklnrtuv";
 pub(crate) fn otp_serial_prefix(serial: Serial) -> String {
-    iter::repeat(0)
-        .take(4)
+    std::iter::repeat_n(0, 4)
         .chain((0..8).rev().map(|i| (serial.0 >> (4 * i)) & 0x0f))
         .map(|i| MODHEX.char_indices().nth(i as usize).unwrap().1)
         .collect()
@@ -376,7 +374,7 @@ pub(crate) fn print_identity(stub: Stub, recipient: Recipient, metadata: Metadat
 }
 
 pub(crate) fn base64_arg<A: AsRef<[u8]>, B: AsMut<[u8]>>(arg: &A, mut buf: B) -> Option<B> {
-    if arg.as_ref().len() != ((4 * buf.as_mut().len()) + 2) / 3 {
+    if arg.as_ref().len() != (4 * buf.as_mut().len()).div_ceil(3) {
         return None;
     }
 

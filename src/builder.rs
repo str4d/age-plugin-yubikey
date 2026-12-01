@@ -1,4 +1,4 @@
-use std::{str::FromStr, time::SystemTime};
+use std::{fmt, str::FromStr, time::SystemTime};
 
 use age_core::secrecy::zeroize::Zeroizing;
 use dialoguer::Password;
@@ -281,11 +281,11 @@ impl FromStr for IdentityType {
     }
 }
 
-impl ToString for IdentityType {
-    fn to_string(&self) -> String {
+impl fmt::Display for IdentityType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IdentityType::Tag => "tag".into(),
-            IdentityType::TagPq => "tagpq".into(),
+            IdentityType::Tag => write!(f, "tag"),
+            IdentityType::TagPq => write!(f, "tagpq"),
         }
     }
 }
