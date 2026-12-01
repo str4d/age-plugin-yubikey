@@ -32,6 +32,7 @@ impl PluginHandler for Handler {
 pub(crate) struct RecipientPlugin {
     recipients: Vec<Recipient>,
     yubikeys: Vec<key::Stub>,
+    advertised_pq: bool,
 }
 
 impl RecipientPluginV1 for RecipientPlugin {
@@ -74,7 +75,30 @@ impl RecipientPluginV1 for RecipientPlugin {
     }
 
     fn labels(&mut self) -> HashSet<String> {
-        HashSet::new()
+        // `labels` runs before wrapping, so classify stubs without retaining a hardware
+        // handle. An unknown certificate must not advertise a label that could disagree
+        // with the recipient selected during wrapping.
+        let mut families = self
+            .recipients
+            .iter()
+            .map(|recipient| matches!(recipient, Recipient::MlKem768P256Tag(_)))
+            .chain(self.yubikeys.iter().filter_map(|stub| {
+                key::identify_stub(stub)
+                    .map(|recipient| matches!(recipient, Recipient::MlKem768P256Tag(_)))
+            }));
+        let Some(first) = families.next() else {
+            self.advertised_pq = false;
+            return HashSet::new();
+        };
+        if families.any(|family| family != first) {
+            return HashSet::new();
+        }
+        self.advertised_pq = first;
+        if first {
+            HashSet::from(["postquantum".to_owned()])
+        } else {
+            HashSet::new()
+        }
     }
 
     fn wrap_file_keys(
@@ -106,8 +130,22 @@ impl RecipientPluginV1 for RecipientPlugin {
         }
 
         // If any errors occurred while fetching recipients from YubiKeys, don't encrypt
-        // the file to any of the other recipients.
-        Ok(if yk_errors.is_empty() {
+        // the file to any of the other recipients. If label negotiation classified a stub
+        // as unknown, refuse rather than emit an unlabelled PQ stanza.
+        let all_recipients_match =
+            self.recipients
+                .iter()
+                .chain(yk_recipients.iter())
+                .all(|recipient| {
+                    matches!(recipient, Recipient::MlKem768P256Tag(_)) == self.advertised_pq
+                });
+        Ok(if !yk_errors.is_empty() {
+            Err(yk_errors)
+        } else if !all_recipients_match {
+            Err(vec![recipient::Error::Internal {
+                message: fl!("plugin-err-mixed-recipients"),
+            }])
+        } else {
             Ok(file_keys
                 .into_iter()
                 .map(|file_key| {
@@ -118,8 +156,6 @@ impl RecipientPluginV1 for RecipientPlugin {
                         .collect()
                 })
                 .collect())
-        } else {
-            Err(yk_errors)
         })
     }
 }

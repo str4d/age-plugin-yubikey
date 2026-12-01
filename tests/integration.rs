@@ -6,6 +6,18 @@ use std::process::{Command, Stdio};
 const PLUGIN_BIN: &str = env!("CARGO_BIN_EXE_age-plugin-yubikey");
 const RECIPIENT: &str = "age1yubikey1q2w7u3vpya839jxxuq8g0sedh3d740d4xvn639sqhr95ejj8vu3hyfumptt";
 
+fn hybrid_recipient() -> String {
+    let mut raw = vec![0; 1184];
+    raw.extend_from_slice(&[
+        0x04, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
+        0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8,
+        0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a,
+        0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40,
+        0x68, 0x37, 0xbf, 0x51, 0xf5,
+    ]);
+    age_core::primitives::bech32_encode(bech32::Hrp::parse_unchecked("age1tagpq"), &raw)
+}
+
 #[test]
 fn cli_help_and_version() {
     let help = Command::new(PLUGIN_BIN).arg("--help").output().unwrap();
@@ -62,21 +74,101 @@ fn recipient_plugin_wraps_each_file_key() {
         age_core::plugin::Connection::open(Path::new(PLUGIN_BIN), "recipient-v1").unwrap();
     conn.unidir_send(|mut phase| {
         phase.send("add-recipient", &[RECIPIENT], &[])?;
+        phase.send("extension-labels", &[], &[])?;
         phase.send("wrap-file-key", &[], &[1; 16])?;
         phase.send("wrap-file-key", &[], &[2; 16])
     })
     .unwrap();
     let mut indices = vec![];
-    conn.bidir_receive(&["recipient-stanza", "error"], |stanza, reply| {
-        assert_eq!(stanza.tag, "recipient-stanza");
-        assert_eq!(stanza.args[1], "piv-p256");
-        assert_eq!(stanza.body.len(), 32);
-        indices.push(stanza.args[0].clone());
+    let mut labels = None;
+    conn.bidir_receive(&["recipient-stanza", "labels", "error"], |stanza, reply| {
+        if stanza.tag == "labels" {
+            labels = Some(stanza.args);
+        } else {
+            assert_eq!(stanza.tag, "recipient-stanza");
+            assert_eq!(stanza.args[1], "piv-p256");
+            assert_eq!(stanza.body.len(), 32);
+            indices.push(stanza.args[0].clone());
+        }
         reply.ok(None)
     })
     .unwrap();
     indices.sort();
     assert_eq!(indices, ["0", "1"]);
+    assert_eq!(labels, Some(vec![]));
+}
+
+#[test]
+fn labeled_hybrid_recipient_advertises_postquantum() {
+    let recipient = hybrid_recipient();
+    let mut conn =
+        age_core::plugin::Connection::open(Path::new(PLUGIN_BIN), "recipient-v1").unwrap();
+    conn.unidir_send(|mut phase| {
+        phase.send("add-recipient", &[recipient.as_str()], &[])?;
+        phase.send("extension-labels", &[], &[])?;
+        phase.send("wrap-file-key", &[], &[1; 16])
+    })
+    .unwrap();
+    let mut labels = None;
+    let mut stanza = None;
+    conn.bidir_receive(
+        &["labels", "recipient-stanza", "error"],
+        |reply_stanza, reply| {
+            match reply_stanza.tag.as_str() {
+                "labels" => labels = Some(reply_stanza.args),
+                "recipient-stanza" => stanza = Some(reply_stanza),
+                tag => panic!("unexpected {tag}"),
+            }
+            reply.ok(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(labels, Some(vec!["postquantum".to_owned()]));
+    assert_eq!(stanza.unwrap().args[1], "mlkem768p256tag");
+}
+
+#[test]
+fn mixed_typed_recipients_are_rejected() {
+    let recipient = hybrid_recipient();
+    let mut conn =
+        age_core::plugin::Connection::open(Path::new(PLUGIN_BIN), "recipient-v1").unwrap();
+    conn.unidir_send(|mut phase| {
+        phase.send("add-recipient", &[recipient.as_str()], &[])?;
+        phase.send(
+            "add-recipient",
+            &["age-plugin-yubikey"],
+            RECIPIENT.as_bytes(),
+        )?;
+        phase.send("extension-labels", &[], &[])?;
+        phase.send("wrap-file-key", &[], &[1; 16])
+    })
+    .unwrap();
+    let mut got_error = false;
+    conn.bidir_receive(&["error", "recipient-stanza"], |stanza, reply| {
+        got_error = stanza.tag == "error";
+        reply.ok(None)
+    })
+    .unwrap();
+    assert!(got_error);
+}
+
+#[test]
+fn hybrid_recipient_requires_extension_labels() {
+    let recipient = hybrid_recipient();
+    let mut conn =
+        age_core::plugin::Connection::open(Path::new(PLUGIN_BIN), "recipient-v1").unwrap();
+    conn.unidir_send(|mut phase| {
+        phase.send("add-recipient", &[recipient.as_str()], &[])?;
+        phase.send("wrap-file-key", &[], &[1; 16])
+    })
+    .unwrap();
+    let mut got_error = false;
+    conn.bidir_receive(&["error", "recipient-stanza"], |stanza, reply| {
+        got_error = stanza.tag == "error";
+        reply.ok(None)
+    })
+    .unwrap();
+    assert!(got_error);
 }
 
 #[test]
