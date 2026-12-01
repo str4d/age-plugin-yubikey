@@ -10,7 +10,7 @@ use x509_cert::{
 use yubikey::{
     certificate::Certificate,
     piv::{generate as yubikey_generate, AlgorithmId, RetiredSlotId, SlotId},
-    Key, PinPolicy, TouchPolicy, YubiKey,
+    PinPolicy, TouchPolicy, YubiKey,
 };
 
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
     fl,
     key::{self, Stub},
     native::{mlkem768p256tag, p256tag},
+    occupancy::certificate_exists,
     util::{Metadata, UsagePolicies},
     Recipient, USABLE_SLOTS,
 };
@@ -76,11 +77,8 @@ impl IdentityBuilder {
         let slot = match self.slot {
             Some(slot) => {
                 if !self.force {
-                    // Check that the slot is empty.
-                    if Key::list(yubikey)?
-                        .into_iter()
-                        .any(|key| key.slot() == SlotId::Retired(slot))
-                    {
+                    // Check the raw certificate object, not the parsed key list.
+                    if certificate_exists(yubikey, slot)? {
                         return Err(Error::SlotIsNotEmpty(slot));
                     }
                 }
@@ -89,13 +87,15 @@ impl IdentityBuilder {
                 slot
             }
             None => {
-                // Use the first empty slot.
-                let keys = Key::list(yubikey)?;
-                USABLE_SLOTS
-                    .iter()
-                    .find(|&&slot| !keys.iter().any(|key| key.slot() == SlotId::Retired(slot)))
-                    .cloned()
-                    .ok_or_else(|| Error::NoEmptySlots(yubikey.serial()))?
+                // Use the first slot without a certificate object.
+                let mut free_slot = None;
+                for &slot in &USABLE_SLOTS {
+                    if !certificate_exists(yubikey, slot)? {
+                        free_slot = Some(slot);
+                        break;
+                    }
+                }
+                free_slot.ok_or_else(|| Error::NoEmptySlots(yubikey.serial()))?
             }
         };
 
@@ -110,6 +110,11 @@ impl IdentityBuilder {
         // because here we _always_ require them to enter their PIN in order to access the
         // protected management key (which is necessary in order to generate identities).
         key::manage(yubikey)?;
+
+        // Recheck after authentication in case another process populated the slot.
+        if !(self.force && self.slot.is_some()) && certificate_exists(yubikey, slot)? {
+            return Err(Error::SlotIsNotEmpty(slot));
+        }
 
         // Generate a new key in the selected slot.
         let generated = yubikey_generate(
