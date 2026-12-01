@@ -1,5 +1,5 @@
-use ml_kem::EncodedSizeUser;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use ml_kem::kem::KeyExport;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::EncodePublicKey;
 use x509_cert::{der::Decode, spki::SubjectPublicKeyInfoRef};
 
@@ -28,11 +28,12 @@ fn public_spki_has_expected_algorithm_and_raw_key() {
     assert_eq!(parsed.algorithm.oid.to_string(), "2.16.840.1.101.3.4.4.2");
     assert!(parsed.algorithm.parameters.is_none());
     assert_eq!(parsed.subject_public_key.unused_bits(), 0);
+    let (_, expected) = expand_pq_key(&[7; 64]);
     assert_eq!(
         parsed.subject_public_key.as_bytes().unwrap(),
-        recipient.0.ek_pq.as_bytes().as_slice()
+        expected.to_bytes().as_slice()
     );
-    assert_eq!(public_key(&der).unwrap(), recipient.0.ek_pq);
+    assert_eq!(public_key(&der).unwrap(), expected);
     for len in 0..der.len() {
         assert!(public_key(&der[..len]).is_none());
     }
@@ -58,7 +59,7 @@ fn seed_only_private_key_matches_certificate_public_key() {
         "3054020100300b060960864801650304040204428040"
     );
     let key = private_key(&encoded, &recipient).unwrap();
-    assert_eq!(key.encapsulation_key(), &recipient.0.ek_pq);
+    assert_eq!(key.encapsulation_key(), &expand_pq_key(&seed).1);
     assert!(private_key(&encoded, &self::recipient(&[8; 64])).is_err());
     for len in 0..encoded.len() {
         assert!(private_key(&encoded[..len], &recipient).is_err());
@@ -110,7 +111,7 @@ fn binding_spki_is_normalized_to_uncompressed_p256() {
     let public = sk.public_key();
     let der = public.to_public_key_der().unwrap();
     let spki = SubjectPublicKeyInfoRef::from_der(der.as_bytes()).unwrap();
-    let point = public.to_encoded_point(true);
+    let point = public.to_sec1_point(true);
     let compressed_spki = SubjectPublicKeyInfoRef {
         algorithm: spki.algorithm,
         subject_public_key: x509_cert::der::asn1::BitStringRef::from_bytes(point.as_bytes())
@@ -122,8 +123,29 @@ fn binding_spki_is_normalized_to_uncompressed_p256() {
     assert_eq!(spki.algorithm.oid.to_string(), "1.2.840.10045.2.1");
     assert_eq!(
         spki.subject_public_key.as_bytes().unwrap(),
-        public.to_encoded_point(false).as_bytes()
+        public.to_sec1_point(false).as_bytes()
     );
+}
+
+#[test]
+fn p256_curve_mismatch_is_rejected() {
+    use x509_cert::der::{Tag, asn1::AnyRef};
+
+    let sk = p256::SecretKey::from_slice(&[1; 32]).unwrap();
+    let public = sk.public_key();
+    let der = public.to_public_key_der().unwrap();
+    let spki = SubjectPublicKeyInfoRef::from_der(der.as_bytes()).unwrap();
+    let wrong_curve = AnyRef::new(Tag::ObjectIdentifier, b"\x2a\x86\x48\xce\x3d\x03\x01").unwrap();
+    let algorithm = x509_cert::spki::AlgorithmIdentifierRef {
+        oid: spki.algorithm.oid,
+        parameters: Some(wrong_curve),
+    };
+    let mismatched = SubjectPublicKeyInfoRef {
+        algorithm,
+        subject_public_key: spki.subject_public_key,
+    };
+    assert!(p256_spki(mismatched.clone()).is_err());
+    assert!(p256::PublicKey::try_from(mismatched).is_err());
 }
 
 #[test]

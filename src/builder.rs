@@ -1,8 +1,10 @@
-use std::{fmt, str::FromStr, time::SystemTime};
+use std::{fmt, str::FromStr};
+
+use std::io;
 
 use age_core::secrecy::zeroize::Zeroizing;
 use dialoguer::Password;
-use rand::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use x509_cert::{
     der::referenced::OwnedToRef, serial_number::SerialNumber, spki::SubjectPublicKeyInfoRef,
     time::Validity,
@@ -165,9 +167,6 @@ impl IdentityBuilder {
             policies.touch,
         )?;
 
-        // TODO: https://github.com/RustCrypto/formats/issues/1488
-        // Document `OwnedToRef` usage in top-level docs somewhere (either of the
-        // crate, or of `SubjectPublicKeyInfoOwned` so we know how to get a reference).
         let (pending_identity, recipient) = identity_type.recipient(generated.owned_to_ref())?;
         if let PendingIdentity::TagPq { dk_seed } = &pending_identity {
             // manage() authenticated the PIN and management key. Publish the
@@ -186,15 +185,7 @@ impl IdentityBuilder {
         eprintln!("{}", fl!("builder-gen-cert"));
 
         // Pick a random serial for the new certificate.
-        let serial = {
-            // TODO: https://github.com/RustCrypto/formats/pull/1270
-            // adds `SerialNumber::generate`; use it when available.
-            let mut serial = [0; 20];
-            OsRng.fill_bytes(&mut serial);
-            // DER INTEGER must fit in 20 octets without a sign-padding octet.
-            serial[0] &= 0x7f;
-            SerialNumber::new(&serial).expect("valid")
-        };
+        let serial = SerialNumber::generate(&mut rand::rand_core::UnwrapErr(SysRng));
 
         let name = self
             .name
@@ -218,14 +209,10 @@ impl IdentityBuilder {
         }
 
         let pq_extension = pending_identity.extension(&recipient);
-        // TODO: https://github.com/RustCrypto/formats/issues/1489
         let subject = certificate_subject(&name).map_err(Error::Build)?;
-        let validity = Validity {
-            not_before: SystemTime::now().try_into().map_err(Error::Build)?,
-            not_after: x509_cert::time::Time::INFINITY,
-        };
+        let validity = Validity::infinity().map_err(Error::Build)?;
         let cert = if identity_type == IdentityType::TagPq {
-            use x509_cert::ext::AsExtension;
+            use x509_cert::ext::ToExtension;
             let mut extensions = vec![policies.to_extension(&subject, &[]).map_err(Error::Build)?];
             extensions.extend(pq_extension);
             let cert = certificate::unsigned(serial, validity, subject, generated, extensions);
@@ -244,13 +231,10 @@ impl IdentityBuilder {
                 validity,
                 subject,
                 generated,
-                // TODO: https://github.com/RustCrypto/formats/issues/1490
-                // TODO: https://github.com/iqlusioninc/yubikey.rs/issues/580
+                // The extension callback is restricted to der::Result<()>.
+                // https://github.com/iqlusioninc/yubikey.rs/issues/580
                 |builder| {
-                    builder.add_extension(&policies).map_err(|e| match e {
-                        x509_cert::builder::Error::Asn1(error) => error,
-                        e => panic!("Cannot handle this error with the yubikey 0.8 crate: {e}"),
-                    })?;
+                    builder.add_extension(&policies)?;
                     Ok(())
                 },
             )?
@@ -311,7 +295,9 @@ impl IdentityType {
             Self::TagPq => {
                 // Generate the PQ half of the identity.
                 let mut dk_seed = Zeroizing::new([0; 64]);
-                OsRng.fill_bytes(&mut dk_seed[..]);
+                SysRng
+                    .try_fill_bytes(&mut dk_seed[..])
+                    .map_err(|error| Error::Io(io::Error::other(error)))?;
                 let (_, ek_pq) = mlkem768p256tag::expand_pq_key(&dk_seed);
 
                 Ok((

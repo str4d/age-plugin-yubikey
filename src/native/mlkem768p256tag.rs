@@ -3,13 +3,16 @@ use std::fmt;
 use age_core::{
     format::{FileKey, Stanza},
     primitives::{bech32_encode_to_fmt, hpke_open, hpke_seal},
-    secrecy::{ExposeSecret, zeroize::Zeroize},
+    secrecy::ExposeSecret,
 };
 use base64::{Engine, prelude::BASE64_STANDARD_NO_PAD};
 use hpke::{Deserializable, Serializable};
-use ml_kem::{KemCore, MlKem768, MlKem768Params};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
-use rand::rngs::OsRng;
+use ml_kem::{
+    Kem as KemCore, MlKem768,
+    kem::{FromSeed, KeyExport},
+};
+use p256::elliptic_curve::sec1::ToSec1Point;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use typenum::Unsigned;
 use x509_cert::spki::SubjectPublicKeyInfoRef;
@@ -45,7 +48,7 @@ impl StanzaVersion {
 }
 
 type Kem = kem::MlKem768P256;
-pub(crate) type PqPrivateKey = ml_kem::kem::DecapsulationKey<MlKem768Params>;
+pub(crate) type PqPrivateKey = ml_kem::DecapsulationKey<MlKem768>;
 
 pub(crate) fn expand_pq_key(
     seed: &[u8; 64],
@@ -53,17 +56,7 @@ pub(crate) fn expand_pq_key(
     <MlKem768 as KemCore>::DecapsulationKey,
     <MlKem768 as KemCore>::EncapsulationKey,
 ) {
-    let mut d = [0; 32];
-    let mut z = [0; 32];
-    d.copy_from_slice(&seed[..32]);
-    z.copy_from_slice(&seed[32..]);
-
-    let (dk_pq, ek_pq) = MlKem768::generate_deterministic(&d.into(), &z.into());
-
-    d.zeroize();
-    z.zeroize();
-
-    (dk_pq, ek_pq)
+    MlKem768::from_seed(seed.into())
 }
 
 /// The non-hybrid tagged age recipient type, designed for hardware keys where decryption
@@ -97,9 +90,8 @@ impl Recipient {
     pub(crate) fn from_certificate(cert: &Certificate) -> Option<Self> {
         let mut extensions = cert
             .cert
-            .tbs_certificate
-            .extensions
-            .as_ref()?
+            .tbs_certificate()
+            .extensions()?
             .iter()
             .filter(|ext| ext.extn_id == storage::PUBLIC_KEY_EXTENSION_OID);
         let extension = extensions.next()?;
@@ -116,10 +108,11 @@ impl Recipient {
         spki: SubjectPublicKeyInfoRef<'_>,
         ek_pq: <MlKem768 as KemCore>::EncapsulationKey,
     ) -> Option<Self> {
-        // TODO: https://github.com/RustCrypto/formats/issues/1604
         let ek_t = p256::PublicKey::try_from(spki).ok()?;
 
-        Some(Self(kem::PublicKey { ek_pq, ek_t }))
+        let mut encoded = ek_pq.to_bytes().to_vec();
+        encoded.extend_from_slice(ek_t.to_sec1_point(false).as_bytes());
+        Self::from_bytes(&encoded)
     }
 
     pub(crate) fn stub_digest(&self) -> [u8; 32] {
@@ -127,7 +120,13 @@ impl Recipient {
     }
 
     pub(crate) fn static_tag(&self) -> [u8; TAG_BYTES] {
-        static_tag(self.0.ek_t.to_encoded_point(false).as_bytes())
+        // The hybrid public key ends with the uncompressed P-256 point.
+        static_tag(
+            self.0
+                .to_bytes()
+                .last_chunk::<65>()
+                .expect("hybrid public key length"),
+        )
     }
 
     pub(super) fn stanza_tag(
@@ -147,7 +146,7 @@ impl Recipient {
             &self.0,
             version.mlkem768p256tag_salt().as_bytes(),
             file_key.expose_secret(),
-            &mut OsRng,
+            &mut UnwrapErr(SysRng),
         );
 
         RecipientLine {
@@ -265,11 +264,6 @@ impl RecipientLine {
             &self.ct,
         )
         .map_err(|_| ())
-        .map(|mut pt| {
-            FileKey::init_with_mut(|file_key| {
-                file_key.copy_from_slice(&pt);
-                pt.zeroize();
-            })
-        })
+        .map(|pt| FileKey::init_with_mut(|file_key| file_key.copy_from_slice(pt.expose_secret())))
     }
 }

@@ -52,7 +52,7 @@ fn sealed_entry_binds_object_slot_key_and_name() {
     aad.extend_from_slice(HYBRID_ENTRY);
     let ciphertext = Aes256Gcm::new((&key).into())
         .encrypt(
-            Nonce::from_slice(&[0; 12]),
+            &Nonce::from([0; 12]),
             Payload {
                 msg: b"private key",
                 aad: &aad,

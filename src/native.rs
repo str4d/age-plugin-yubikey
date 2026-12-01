@@ -49,12 +49,12 @@ impl<'a, Kem> Clone for YubiKeyKemPrivateKey<'a, Kem> {
     }
 }
 
-impl<'a, Kem> PartialEq for YubiKeyKemPrivateKey<'a, Kem> {
-    fn eq(&self, other: &Self) -> bool {
-        self.conn.read().unwrap().stub() == other.conn.read().unwrap().stub()
+impl<Kem> subtle::ConstantTimeEq for YubiKeyKemPrivateKey<'_, Kem> {
+    fn ct_eq(&self, other: &Self) -> subtle::Choice {
+        // These handles only compare public identity stubs, never private key material.
+        u8::from(self.conn.read().unwrap().stub() == other.conn.read().unwrap().stub()).into()
     }
 }
-impl<'a, Kem> Eq for YubiKeyKemPrivateKey<'a, Kem> {}
 
 impl<'a, Kem: hpke::Kem> hpke::Serializable for YubiKeyKemPrivateKey<'a, Kem> {
     type OutputSize = <Kem::PrivateKey as hpke::Serializable>::OutputSize;

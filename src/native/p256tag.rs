@@ -4,15 +4,12 @@ use std::marker::PhantomData;
 use age_core::{
     format::{FileKey, Stanza},
     primitives::{bech32_encode_to_fmt, hpke_open, hpke_seal},
-    secrecy::{ExposeSecret, zeroize::Zeroize},
+    secrecy::ExposeSecret,
 };
 use base64::{Engine, prelude::BASE64_STANDARD_NO_PAD};
 use hpke::{Deserializable, Serializable};
-use p256::{
-    EncodedPoint,
-    elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint},
-};
-use rand::rngs::OsRng;
+use p256::{Sec1Point, elliptic_curve::sec1::ToSec1Point};
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 use yubikey::Certificate;
@@ -63,7 +60,7 @@ type Kem = hpke::kem::DhP256HkdfSha256;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Recipient {
     /// Compressed encoding of the recipient public key.
-    compressed: EncodedPoint,
+    compressed: Sec1Point,
     /// Cached in-memory representation, for HPKE.
     pk_recip: <Kem as hpke::Kem>::PublicKey,
 }
@@ -83,15 +80,15 @@ impl fmt::Debug for Recipient {
 impl Recipient {
     /// Attempts to parse a valid p256tag recipient from its compressed SEC-1 byte encoding.
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let encoded = p256::EncodedPoint::from_bytes(bytes).ok()?;
+        let encoded = Sec1Point::from_bytes(bytes).ok()?;
         if !encoded.is_compressed() {
             return None;
         }
 
-        let point = p256::PublicKey::from_encoded_point(&encoded).into_option()?;
+        let point = p256::PublicKey::from_sec1_bytes(encoded.as_bytes()).ok()?;
 
         let pk_recip =
-            <Kem as hpke::Kem>::PublicKey::from_bytes(point.to_encoded_point(false).as_bytes())
+            <Kem as hpke::Kem>::PublicKey::from_bytes(point.to_sec1_point(false).as_bytes())
                 .expect("valid");
 
         Some(Self {
@@ -108,10 +105,8 @@ impl Recipient {
         // Check that the certificate encoding is uncompressed.
         let pk_recip =
             <Kem as hpke::Kem>::PublicKey::from_bytes(spki.subject_public_key.as_bytes()?).ok()?;
-
-        // TODO: https://github.com/RustCrypto/formats/issues/1604
         let point = p256::PublicKey::try_from(spki).ok()?;
-        let compressed = point.to_encoded_point(true);
+        let compressed = point.to_sec1_point(true);
 
         Some(Self {
             compressed,
@@ -120,7 +115,7 @@ impl Recipient {
     }
 
     /// Returns the compressed SEC-1 encoding of this recipient.
-    pub(crate) fn to_compressed(&self) -> p256::EncodedPoint {
+    pub(crate) fn to_compressed(&self) -> Sec1Point {
         self.compressed
     }
 
@@ -149,7 +144,7 @@ impl Recipient {
             &self.pk_recip,
             version.p256tag_salt().as_bytes(),
             file_key.expose_secret(),
-            &mut OsRng,
+            &mut UnwrapErr(SysRng),
         );
 
         RecipientLine {
@@ -260,12 +255,7 @@ impl RecipientLine {
             &self.ct,
         )
         .map_err(|_| ())
-        .map(|mut pt| {
-            FileKey::init_with_mut(|file_key| {
-                file_key.copy_from_slice(&pt);
-                pt.zeroize();
-            })
-        })
+        .map(|pt| FileKey::init_with_mut(|file_key| file_key.copy_from_slice(pt.expose_secret())))
     }
 }
 
@@ -322,20 +312,20 @@ impl<'a> hpke::Kem for YubiKeyDhP256HkdfSha256<'a> {
         // output values are 255x the digest size of the hash function. Since these
         // values are fixed at compile time, we don't worry about it.
         let mut shared_secret = <hpke::kem::SharedSecret<Self> as Default>::default();
-        hpke::kdf::extract_and_expand::<hpke::kdf::HkdfSha256>(
-            &kex_res_eph,
+        <hpke::kdf::HkdfSha256 as hpke::kdf::Kdf>::extract_and_expand(
+            kex_res_eph.as_ref(),
             suite_id,
             &kem_context,
-            &mut shared_secret.0,
+            shared_secret.0.as_mut_slice(),
         )
         .expect("shared secret is way too big");
         Ok(shared_secret)
     }
 
-    fn encap<R: rand::CryptoRng + rand::RngCore>(
+    fn encap_with_rng(
         _: &Self::PublicKey,
         _: Option<(&Self::PrivateKey, &Self::PublicKey)>,
-        _: &mut R,
+        _: &mut impl rand::CryptoRng,
     ) -> Result<(hpke::kem::SharedSecret<Self>, Self::EncappedKey), hpke::HpkeError> {
         unreachable!("Never called")
     }

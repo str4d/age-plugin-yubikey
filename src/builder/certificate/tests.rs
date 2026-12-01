@@ -1,11 +1,7 @@
 use p256::pkcs8::EncodePublicKey;
 use x509_cert::{
-    der::{
-        asn1::{BitString, OctetString},
-        referenced::OwnedToRef,
-        Decode, Encode,
-    },
-    ext::{AsExtension, Extension},
+    der::{Decode, Encode, asn1::OctetString, referenced::OwnedToRef},
+    ext::{Extension, ToExtension},
     serial_number::SerialNumber,
     spki::SubjectPublicKeyInfoOwned,
     time::{Time, Validity},
@@ -25,18 +21,29 @@ fn certificate(extensions: Vec<Extension>) -> Certificate {
         .public_key()
         .to_public_key_der()
         .unwrap();
-    let subject = subject("test, name+✨").unwrap();
+    certificate_with(
+        subject("test, name+✨").unwrap(),
+        SubjectPublicKeyInfoOwned::from_der(public.as_bytes()).unwrap(),
+        extensions,
+    )
+}
+
+fn certificate_with(
+    subject: x509_cert::name::Name,
+    subject_public_key_info: SubjectPublicKeyInfoOwned,
+    extensions: Vec<Extension>,
+) -> Certificate {
     super::unsigned(
         SerialNumber::new(&[1]).unwrap(),
-        Validity {
-            not_before: Time::try_from(
+        Validity::new(
+            Time::try_from(
                 std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
             )
             .unwrap(),
-            not_after: Time::INFINITY,
-        },
+            Time::INFINITY,
+        ),
         subject,
-        SubjectPublicKeyInfoOwned::from_der(public.as_bytes()).unwrap(),
+        subject_public_key_info,
         extensions,
     )
 }
@@ -110,11 +117,11 @@ fn legacy_seed_extension_is_rejected() {
 #[test]
 fn unsigned_certificate_uses_rfc_9925_signature_and_roundtrips_der() {
     let cert = certificate(vec![]);
-    let algorithm = &cert.cert.tbs_certificate.signature;
+    let algorithm = &cert.cert.tbs_certificate().signature();
     assert_eq!(algorithm.oid, "1.3.6.1.5.5.7.6.36".parse().unwrap());
     assert!(algorithm.parameters.is_none());
-    assert_eq!(&cert.cert.signature_algorithm, algorithm);
-    assert!(cert.cert.signature.as_bytes().unwrap().is_empty());
+    assert_eq!(&cert.cert.signature_algorithm(), algorithm);
+    assert!(cert.cert.signature().as_bytes().unwrap().is_empty());
 
     let der = cert.cert.to_der().unwrap();
     let decoded = Certificate::from_bytes(der.clone()).unwrap();
@@ -133,20 +140,23 @@ fn unknown_critical_extension_is_rejected() {
 
 #[test]
 fn p256tag_certificates_require_uncompressed_public_keys() {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
 
-    let mut cert = certificate(vec![]);
-    let point = p256::PublicKey::try_from(cert.subject_pki()).unwrap();
+    let public = p256::SecretKey::from_slice(&[1; 32]).unwrap().public_key();
+    let cert = certificate(vec![]);
     assert!(crate::native::p256tag::Recipient::from_certificate(&cert).is_some());
     assert!(identify_recipient(&cert).is_some());
 
-    cert.cert
-        .tbs_certificate
-        .subject_public_key_info
-        .subject_public_key =
-        BitString::from_bytes(point.to_encoded_point(true).as_bytes()).unwrap();
-    assert!(crate::native::p256tag::Recipient::from_certificate(&cert).is_none());
-    assert!(identify_recipient(&cert).is_none());
+    let compressed = x509_cert::spki::SubjectPublicKeyInfoOwned {
+        algorithm: cert.subject_pki().algorithm.into(),
+        subject_public_key: x509_cert::der::asn1::BitString::from_bytes(
+            public.to_sec1_point(true).as_bytes(),
+        )
+        .unwrap(),
+    };
+    let compressed_cert = certificate_with(subject("test, name+✨").unwrap(), compressed, vec![]);
+    assert!(crate::native::p256tag::Recipient::from_certificate(&compressed_cert).is_none());
+    assert!(identify_recipient(&compressed_cert).is_none());
 }
 
 fn certificate_with_subject_string_tags(tags: [x509_cert::der::Tag; 3]) -> Certificate {
@@ -156,10 +166,9 @@ fn certificate_with_subject_string_tags(tags: [x509_cert::der::Tag; 3]) -> Certi
         name::RelativeDistinguishedName,
     };
 
-    let mut cert = certificate(vec![]);
     // Pin the OIDs directly, to avoid API constant name confusion during refactors
     // (which has introduced bugs before, such as using similarly-named LDAP OIDs).
-    cert.cert.tbs_certificate.subject = [
+    let subject = [
         (ObjectIdentifier::new_unwrap("2.5.4.10"), crate::BINARY_NAME),
         (
             ObjectIdentifier::new_unwrap("2.5.4.11"),
@@ -172,13 +181,33 @@ fn certificate_with_subject_string_tags(tags: [x509_cert::der::Tag; 3]) -> Certi
     .map(|((oid, value), tag)| {
         RelativeDistinguishedName::try_from(vec![AttributeTypeAndValue {
             oid,
-            value: Any::new(tag, value.as_bytes().to_vec()).unwrap(),
+            value: Any::new(
+                tag,
+                if tag == x509_cert::der::Tag::BmpString {
+                    value
+                        .encode_utf16()
+                        .flat_map(u16::to_be_bytes)
+                        .collect()
+                } else {
+                    value.as_bytes().to_vec()
+                },
+            )
+            .unwrap(),
         }])
         .unwrap()
     })
-    .collect::<Vec<_>>()
-    .into();
-    cert
+    .collect::<Vec<_>>();
+    let subject = x509_cert::name::Name::hazmat_from_rdn_sequence(subject.into());
+    let public = p256::SecretKey::from_slice(&[1; 32])
+        .unwrap()
+        .public_key()
+        .to_public_key_der()
+        .unwrap();
+    certificate_with(
+        subject,
+        SubjectPublicKeyInfoOwned::from_der(public.as_bytes()).unwrap(),
+        vec![],
+    )
 }
 
 #[test]
@@ -195,7 +224,7 @@ fn generated_subject_matches_released_attribute_oids() {
     let cert = certificate_with_subject_string_tags([x509_cert::der::Tag::Utf8String; 3]);
     assert_eq!(
         subject("ASCII name").unwrap(),
-        cert.cert.tbs_certificate.subject
+        cert.cert.tbs_certificate().subject().clone()
     );
 }
 
@@ -218,6 +247,59 @@ fn subject_metadata_accepts_released_directory_string_variants() {
 }
 
 #[test]
+fn bmp_subject_strings_preserve_non_ascii_metadata() {
+    use x509_cert::der::Tag;
+
+    let cert = certificate_with_subject_string_tags([Tag::BmpString; 3]);
+    assert_eq!(
+        util::extract_name_and_version(&cert.cert, false),
+        Some(("ASCII name".into(), Some(env!("CARGO_PKG_VERSION").into())))
+    );
+
+    let subject = [
+        (
+            x509_cert::der::oid::ObjectIdentifier::new_unwrap("2.5.4.10"),
+            crate::BINARY_NAME,
+        ),
+        (x509_cert::der::oid::ObjectIdentifier::new_unwrap("2.5.4.11"), "版本"),
+        (x509_cert::der::oid::ObjectIdentifier::new_unwrap("2.5.4.3"), "名✨"),
+    ]
+    .into_iter()
+    .map(|(oid, value)| {
+        x509_cert::name::RelativeDistinguishedName::try_from(vec![
+            x509_cert::attr::AttributeTypeAndValue {
+                oid,
+                value: x509_cert::der::asn1::Any::new(
+                    Tag::BmpString,
+                    value
+                        .encode_utf16()
+                        .flat_map(u16::to_be_bytes)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            },
+        ])
+        .unwrap()
+    })
+    .collect::<Vec<_>>();
+    let subject = x509_cert::name::Name::hazmat_from_rdn_sequence(subject.into());
+    let public = p256::SecretKey::from_slice(&[1; 32])
+        .unwrap()
+        .public_key()
+        .to_public_key_der()
+        .unwrap();
+    let cert = certificate_with(
+        subject,
+        SubjectPublicKeyInfoOwned::from_der(public.as_bytes()).unwrap(),
+        vec![],
+    );
+    assert_eq!(
+        util::extract_name_and_version(&cert.cert, false),
+        Some(("名✨".into(), Some("版本".into())))
+    );
+}
+
+#[test]
 fn unsupported_subject_strings_preserve_metadata_fallbacks() {
     use x509_cert::der::Tag;
 
@@ -226,7 +308,7 @@ fn unsupported_subject_strings_preserve_metadata_fallbacks() {
     assert!(util::extract_name_and_version(&cert.cert, false).is_none());
     assert_eq!(
         util::extract_name_and_version(&cert.cert, true),
-        Some((cert.cert.tbs_certificate.subject.to_string(), None))
+        Some((cert.cert.tbs_certificate().subject().to_string(), None))
     );
 
     let cert =
@@ -253,7 +335,7 @@ fn unknown_policy_bytes_are_handled_independently() {
 #[test]
 fn external_slot_policies_come_from_attestation_not_the_slot_certificate() {
     use crate::util::Metadata;
-    use yubikey::{piv::RetiredSlotId, Serial};
+    use yubikey::{Serial, piv::RetiredSlotId};
 
     let make_cert = |pin, touch| {
         let extension = UsagePolicies { pin, touch }
@@ -261,7 +343,7 @@ fn external_slot_policies_come_from_attestation_not_the_slot_certificate() {
             .unwrap();
         certificate(vec![extension])
     };
-    let mut slot_cert = make_cert(PinPolicy::Never, TouchPolicy::Never);
+    let slot_cert = make_cert(PinPolicy::Never, TouchPolicy::Never);
     let serial = Serial(1);
     let slot = RetiredSlotId::R1;
     let metadata = Metadata::extract_with_attestation(serial, slot, &slot_cert, true, || {
@@ -273,7 +355,17 @@ fn external_slot_policies_come_from_attestation_not_the_slot_certificate() {
         (Some(PinPolicy::Never), Some(TouchPolicy::Never))
     );
 
-    slot_cert.cert.tbs_certificate.subject = "CN=external".parse().unwrap();
+    let external_subject = "CN=external".parse().unwrap();
+    let public = p256::SecretKey::from_slice(&[1; 32])
+        .unwrap()
+        .public_key()
+        .to_public_key_der()
+        .unwrap();
+    let slot_cert = certificate_with(
+        external_subject,
+        SubjectPublicKeyInfoOwned::from_der(public.as_bytes()).unwrap(),
+        vec![],
+    );
     let attested = make_cert(PinPolicy::Always, TouchPolicy::Cached);
     let metadata =
         Metadata::extract_with_attestation(serial, slot, &slot_cert, true, || Some(attested.cert))

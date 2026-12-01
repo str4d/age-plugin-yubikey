@@ -1,8 +1,13 @@
 //! C2SP piv-hybrid public-key extension and seed-only RFC 9935 private keys.
 
 use age_core::secrecy::zeroize::Zeroizing;
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+use hpke::Serializable;
+use ml_kem::{
+    MlKem768,
+    kem::{Kem, KeyExport, KeySizeUser},
+};
 use p256::pkcs8::EncodePublicKey;
+use typenum::Unsigned;
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 use yubikey::{PinPolicy, YubiKey, piv::SlotId};
 
@@ -32,37 +37,27 @@ const PRIVATE_PREFIX: &[u8] = &[
     0x04, 0x02, 0x04, 0x42, 0x80, 0x40,
 ];
 
-pub(super) fn public_key(bytes: &[u8]) -> Option<<MlKem768 as KemCore>::EncapsulationKey> {
+pub(super) fn public_key(bytes: &[u8]) -> Option<<MlKem768 as Kem>::EncapsulationKey> {
     let raw = bytes.strip_prefix(PUBLIC_PREFIX)?;
-    if raw.len() != 1184 {
-        return None;
-    }
-    // Encapsulation-key decoding in ml-kem 0.2 reduces coefficients. Reject
-    // noncanonical coefficients instead of silently accepting a different key.
-    if raw[..1152].chunks_exact(3).any(|b| {
-        let a = u16::from(b[0]) | ((u16::from(b[1]) & 0x0f) << 8);
-        let c = (u16::from(b[1]) >> 4) | (u16::from(b[2]) << 4);
-        a >= 3329 || c >= 3329
-    }) {
-        return None;
-    }
-    Some(<MlKem768 as KemCore>::EncapsulationKey::from_bytes(
-        raw.try_into().ok()?,
-    ))
+    <MlKem768 as Kem>::EncapsulationKey::new(raw.try_into().ok()?).ok()
 }
 
 /// Loads the seed-only OneAsymmetricKey v1 profile required by piv-hybrid.
 pub(crate) fn private_key(bytes: &[u8], recipient: &Recipient) -> Result<PqPrivateKey, Error> {
     let seed = private_seed(bytes)?;
     let (dk, ek) = expand_pq_key(&seed);
-    if ek != recipient.0.ek_pq {
+    let encoded = recipient.0.to_bytes();
+    let pq_len = <<MlKem768 as Kem>::EncapsulationKey as KeySizeUser>::KeySize::USIZE;
+    if ek.to_bytes().as_slice() != &encoded[..pq_len] {
         return Err(Error::HybridKeyInvalid);
     }
     Ok(dk)
 }
 
 pub(crate) fn public_key_der(recipient: &Recipient) -> Vec<u8> {
-    [PUBLIC_PREFIX, recipient.0.ek_pq.as_bytes().as_slice()].concat()
+    let encoded = recipient.0.to_bytes();
+    let pq_len = <<MlKem768 as Kem>::EncapsulationKey as KeySizeUser>::KeySize::USIZE;
+    [PUBLIC_PREFIX, &encoded[..pq_len]].concat()
 }
 
 pub(crate) fn store_private_key(
@@ -97,8 +92,9 @@ pub(crate) fn store_private_key(
 }
 
 pub(crate) fn p256_spki(spki: SubjectPublicKeyInfoRef<'_>) -> Result<Vec<u8>, Error> {
-    let pk = p256::PublicKey::try_from(spki).map_err(|_| Error::InvalidPivData)?;
-    pk.to_public_key_der()
+    p256::PublicKey::try_from(spki)
+        .map_err(|_| Error::InvalidPivData)?
+        .to_public_key_der()
         .map(|der| der.as_bytes().to_vec())
         .map_err(|_| Error::InvalidPivData)
 }
@@ -124,7 +120,7 @@ fn private_seed(bytes: &[u8]) -> Result<Zeroizing<[u8; 64]>, Error> {
             key.sequence(|reader| {
                 let version = reader.decode::<u8>()?;
                 let algorithm = reader.decode::<AlgorithmIdentifierRef<'_>>()?;
-                let private_key = reader.decode::<OctetStringRef<'_>>()?;
+                let private_key = reader.decode::<&OctetStringRef>()?;
                 Ok((version, algorithm, private_key))
             })
         })

@@ -1,13 +1,10 @@
 use std::fmt;
 
 use base64::{Engine, prelude::BASE64_STANDARD_NO_PAD};
-use p256::pkcs8::{AssociatedOid, ObjectIdentifier};
+use x509_cert::der::oid::{AssociatedOid, ObjectIdentifier};
 use x509_cert::{
-    der::{
-        self, Decode, Encode,
-        oid::db::rfc4519::{COMMON_NAME, ORGANIZATION_NAME, ORGANIZATIONAL_UNIT_NAME},
-    },
-    ext::{AsExtension, pkix::name::DirectoryString},
+    der::{self, Decode},
+    ext::Criticality,
 };
 use yubikey::{
     Certificate, PinPolicy, Serial, TouchPolicy, YubiKey,
@@ -45,9 +42,8 @@ impl UsagePolicies {
         // We store the PIN and touch policies for identities in their certificates
         // using the same certificate extension as PIV attestations.
         // https://developers.yubico.com/PIV/Introduction/PIV_attestation.html
-        cert.tbs_certificate
-            // TODO: https://github.com/RustCrypto/formats/issues/1491
-            .get::<Self>()
+        cert.tbs_certificate()
+            .get_extension::<Self>()
             .ok()
             .flatten()
             .map(|(_, policies)| policies)
@@ -99,9 +95,8 @@ impl der::Encode for UsagePolicies {
     }
 
     fn encode(&self, encoder: &mut impl der::Writer) -> der::Result<()> {
-        // TODO: https://github.com/RustCrypto/formats/issues/1490
         // Yubico's PIV attestation format stores two raw bytes: PIN policy first, then
-        // touch policy. Write only those bytes here; `AsExtension::to_extension` wraps
+        // touch policy. Write only those bytes here; `ToExtension::to_extension` wraps
         // them in the X.509 extnValue OCTET STRING.
         // https://developers.yubico.com/PIV/Introduction/PIV_attestation.html
         encoder.write(&[self.pin.into(), self.touch.into()])
@@ -109,8 +104,9 @@ impl der::Encode for UsagePolicies {
 }
 
 impl<'a> der::Decode<'a> for UsagePolicies {
+    type Error = der::Error;
+
     fn decode<R: der::Reader<'a>>(decoder: &mut R) -> der::Result<Self> {
-        // TODO: https://github.com/RustCrypto/formats/issues/1492
         // We should only ever see one of the three concrete values for either policy, but
         // handle unknown values just in case. Decoded policies are only used as metadata;
         // we don't rewrite existing certificates so we don't need round-trip encoding on
@@ -122,13 +118,12 @@ impl<'a> der::Decode<'a> for UsagePolicies {
     }
 }
 
-impl AsExtension for UsagePolicies {
-    fn critical(
+impl Criticality for UsagePolicies {
+    fn criticality(
         &self,
         _subject: &x509_cert::name::Name,
         _extensions: &[x509_cert::ext::Extension],
     ) -> bool {
-        // TODO: https://github.com/RustCrypto/formats/issues/1490
         false
     }
 }
@@ -177,58 +172,41 @@ pub(crate) fn otp_serial_prefix(serial: Serial) -> String {
         .collect()
 }
 
-fn directory_string(value: &der::asn1::Any) -> Option<String> {
-    match DirectoryString::from_der(&value.to_der().ok()?).ok()? {
-        DirectoryString::PrintableString(s) => Some(s.as_str().to_owned()),
-        DirectoryString::TeletexString(s) => Some(s.as_str().to_owned()),
-        DirectoryString::Utf8String(s) => Some(s),
-    }
-}
-
 pub(crate) fn extract_name_and_version(
     cert: &x509_cert::Certificate,
     all: bool,
 ) -> Option<(String, Option<String>)> {
     // Look at Subject Organization to determine if we created this.
     match cert
-        .tbs_certificate
-        .subject
-        // TODO: https://github.com/RustCrypto/formats/issues/1493
-        // Replicate `iter_organization` from `x509-parser`, or figure out some
-        // other way to reliably access common / predictable parts of a subject. Could
-        // maybe gate a getter on a concrete `Profile` (or on a sub-trait)?
-        .as_ref()
-        .iter()
-        .flat_map(|n| n.as_ref().iter().find(|a| a.oid == ORGANIZATION_NAME))
-        .next()
+        .tbs_certificate()
+        .subject()
+        .organization()
+        .ok()
+        .flatten()
+        .map(String::from)
+        .as_deref()
     {
-        Some(org) if directory_string(&org.value).as_deref() == Some(BINARY_NAME) => {
-            // We store the identity name as a Common Name attribute.
+        Some(BINARY_NAME) => {
+            // We write both CN and OU, but keep an empty value if either is missing
+            // or unreadable in a certificate we read.
             let name = cert
-                .tbs_certificate
-                .subject
-                // TODO: https://github.com/RustCrypto/formats/issues/1493
-                .as_ref()
-                .iter()
-                .flat_map(|n| n.as_ref().iter().find(|a| a.oid == COMMON_NAME))
-                .next()
-                .and_then(|cn| directory_string(&cn.value))
-                .unwrap_or_default(); // TODO: This should always be present.
+                .tbs_certificate()
+                .subject()
+                .common_name()
+                .ok()
+                .flatten()
+                .map(String::from)
+                .unwrap_or_default();
 
             // We store the binary version as an Organizational Unit attribute.
             let version = cert
-                .tbs_certificate
-                .subject
-                .as_ref()
-                .iter()
-                .flat_map(|n| {
-                    n.as_ref()
-                        .iter()
-                        .find(|a| a.oid == ORGANIZATIONAL_UNIT_NAME)
-                })
-                .next()
-                .and_then(|ou| directory_string(&ou.value))
-                .unwrap_or_default(); // TODO: This should always be present.
+                .tbs_certificate()
+                .subject()
+                .organization_unit()
+                .ok()
+                .flatten()
+                .map(String::from)
+                .unwrap_or_default();
 
             Some((name, Some(version)))
         }
@@ -239,7 +217,7 @@ pub(crate) fn extract_name_and_version(
             }
 
             // Display the entire subject.
-            let name = cert.tbs_certificate.subject.to_string();
+            let name = cert.tbs_certificate().subject().to_string();
 
             Some((name, None))
         }
@@ -298,8 +276,8 @@ impl Metadata {
                 version,
                 created: chrono::DateTime::<chrono::Utc>::from(
                     cert.cert
-                        .tbs_certificate
-                        .validity
+                        .tbs_certificate()
+                        .validity()
                         .not_before
                         .to_system_time(),
                 )

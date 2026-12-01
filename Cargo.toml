@@ -22,30 +22,32 @@ assets = [
 ]
 
 [dependencies]
-aes-gcm = "0.10"
-age-core = "0.11"
-age-plugin = "0.6"
-base64 = "0.22"
-bech32 = "0.11"
+aes-gcm = "0.11"
+age-core = "0.13"
+age-plugin = "0.8"
+base64 = "0.23"
+bech32 = "0.12"
 chrono = "0.4"
 console = { version = "0.15", default-features = false }
 dialoguer = { version = "0.11", default-features = false, features = ["password"] }
+der = "0.8"
 env_logger = "0.10"
 gumdrop = "0.8"
 hex = "0.4"
-hkdf = "0.12"
-hpke = { version = "0.12", default-features = false, features = ["alloc", "p256"] }
+hkdf = "0.13"
+hpke = { version = "0.15.2", default-features = false, features = ["alloc", "nistp", "mlkem", "chacha"] }
 log = "0.4"
-ml-kem = { version = "0.2", features = ["deterministic"] }
-p256 = { version = "0.13", features = ["ecdh", "pkcs8"] }
+ml-kem = { version = "0.3", features = ["zeroize"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "pkcs8", "std"] }
 pcsc = "2.4"
-rand = "0.8"
-sha2 = "0.10"
-sha3 = "0.10"
+rand = "0.10"
+sha2 = "0.11"
+sha3 = "0.12"
+subtle = "2"
 typenum = "1"
 which = "5"
-x509-cert = "0.2"
-yubikey = { version = "0.8", features = ["untested"] }
+x509-cert = { version = "0.3", features = ["builder", "hazmat"] }
+yubikey = "=0.9.0-rc.0"
 
 # Translations
 i18n-embed = { version = "0.15", features = ["desktop-requester", "fluent-system"] }
@@ -62,7 +64,3 @@ man = "0.3"
 tempfile = "3"
 test-with = "0.11"
 which = "5"
-
-[patch.crates-io]
-age-core = { git = "https://github.com/str4d/rage.git", rev = "e08c450aa5d7b1cc5706094080c0042ddd60aaf7" }
-age-plugin = { git = "https://github.com/str4d/rage.git", rev = "e08c450aa5d7b1cc5706094080c0042ddd60aaf7" }

@@ -5,6 +5,7 @@ use age_core::secrecy::{ExposeSecret, SecretString};
 use age_plugin::{Callbacks, identity};
 use dialoguer::Password;
 use log::{debug, error, warn};
+use rand::rngs::SysRng;
 use std::convert::Infallible;
 use std::env;
 use std::fmt;
@@ -34,11 +35,11 @@ use crate::{
 };
 
 fn metadata_matches(
-    algorithm: yubikey::piv::ManagementAlgorithmId,
+    algorithm: yubikey::piv::SlotAlgorithmId,
     reported: Option<&[u8]>,
     spki: &[u8],
 ) -> Result<bool, Error> {
-    if algorithm != yubikey::piv::ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256) {
+    if algorithm != yubikey::piv::SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256) {
         return Ok(false);
     }
     Ok(reported.ok_or(Error::InvalidPivData)? == spki)
@@ -509,19 +510,20 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
     }
 
     match MgmKey::get_protected(yubikey) {
-        Ok(mgm_key) => yubikey.authenticate(mgm_key).map_err(|e| match e {
+        Ok(mgm_key) => yubikey.authenticate(&mgm_key).map_err(|e| match e {
             yubikey::Error::AuthenticationError => Error::ManagementKeyAuth,
             _ => e.into(),
         })?,
         Err(yubikey::Error::AuthenticationError) => Err(Error::ManagementKeyAuth)?,
         _ => {
             // Try to authenticate with the default management key.
+            let default_key = MgmKey::get_default(yubikey)?;
             yubikey
-                .authenticate(MgmKey::default())
+                .authenticate(&default_key)
                 .map_err(|_| Error::CustomManagementKey)?;
 
             // Migrate to a PIN-protected management key.
-            let mgm_key = MgmKey::generate();
+            let mgm_key = MgmKey::generate_for(yubikey, &mut SysRng)?;
             eprintln!();
             eprintln!("{}", fl!("mgr-changing-mgmt-key"));
             eprint!("... ");
@@ -545,9 +547,9 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
 pub(crate) fn identify_recipient(cert: &Certificate) -> Option<Recipient> {
     let extensions = cert
         .cert
-        .tbs_certificate
-        .extensions
-        .as_deref()
+        .tbs_certificate()
+        .extensions()
+        .map(Vec::as_slice)
         .unwrap_or_default();
 
     // If the certificate contains any unrecognised critical extensions, reject it: we
@@ -1095,7 +1097,7 @@ impl Connection {
 mod tests {
     use std::cell::Cell;
 
-    use yubikey::{Serial, piv::AlgorithmId, piv::ManagementAlgorithmId, piv::RetiredSlotId};
+    use yubikey::{Serial, piv::AlgorithmId, piv::RetiredSlotId, piv::SlotAlgorithmId};
 
     use super::{Stub, StubBinding, metadata_matches, open_with_agent_retry};
 
@@ -1225,18 +1227,16 @@ mod tests {
         let expected = [1, 2, 3];
         assert!(
             metadata_matches(
-                ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+                SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256),
                 Some(&expected),
                 &expected,
             )
             .unwrap()
         );
-        assert!(
-            !metadata_matches(ManagementAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap()
-        );
+        assert!(!metadata_matches(SlotAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap());
         assert!(
             !metadata_matches(
-                ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+                SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256),
                 Some(&[4, 5, 6]),
                 &expected,
             )

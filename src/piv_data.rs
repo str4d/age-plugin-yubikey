@@ -4,8 +4,10 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
+use std::io;
+
 use age_core::secrecy::zeroize::Zeroizing;
-use rand::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use yubikey::{YubiKey, piv::SlotId};
 
@@ -210,7 +212,7 @@ impl SlotData {
                     split(&entry.value, 12).map_err(|_| Error::HybridKeyInvalid)?;
                 let plaintext = Aes256Gcm::new(key.into())
                     .decrypt(
-                        Nonce::from_slice(nonce),
+                        &Nonce::try_from(nonce).map_err(|_| Error::HybridKeyInvalid)?,
                         Payload {
                             msg: ciphertext,
                             aad: &self.aad(HYBRID_ENTRY),
@@ -238,10 +240,12 @@ impl SlotData {
         }
         let (kind, value) = if let Some(key) = sealing_key {
             let mut nonce = [0; 12];
-            OsRng.fill_bytes(&mut nonce);
+            SysRng
+                .try_fill_bytes(&mut nonce)
+                .map_err(|error| Error::Io(io::Error::other(error)))?;
             let ciphertext = Aes256Gcm::new(key.into())
                 .encrypt(
-                    Nonce::from_slice(&nonce),
+                    &Nonce::from(nonce),
                     Payload {
                         msg: value,
                         aad: &self.aad(HYBRID_ENTRY),
@@ -309,7 +313,9 @@ fn ensure_iris_key(store: &mut impl ObjectStore) -> Result<Zeroizing<[u8; 32]>, 
             return Ok((key, None));
         }
         let mut key = Zeroizing::new([0; 32]);
-        OsRng.fill_bytes(key.as_mut());
+        SysRng
+            .try_fill_bytes(key.as_mut())
+            .map_err(|error| Error::Io(io::Error::other(error)))?;
         let bytes = encode_iris(&mut fields, &key)?;
         Ok((key, Some(bytes)))
     })
