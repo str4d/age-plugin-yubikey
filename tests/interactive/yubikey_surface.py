@@ -16,7 +16,7 @@ from yubikey_cleanup import (authenticated_ykman, cleanup_owned, openssl, owned_
                              read_cert_der, read_slot_data, remove_owned_slot_data, slot_subject)
 from yubikey_hybrid import check_hybrid_storage
 from yubikey_provision import first_free_slot, generate, preflight, preflight_device, ykman
-from yubikey_protocol import check, exercise, exercise_missing_data
+from yubikey_protocol import check, exercise, exercise_missing_data, old_identity_stub
 
 
 def cli(binary, args, timeout, error=None):
@@ -34,6 +34,11 @@ def field(record, label):
     matches = re.findall(r"(?m)^#\s*" + re.escape(label) + r": ([^\n]+)$", record)
     check(len(matches) == 1, f"missing or duplicated {label} field")
     return matches[0]
+
+
+def check_saved_stub(saved_stub, current_stub, kind):
+    check(saved_stub in (current_stub, old_identity_stub(current_stub, kind)),
+          'prior identity stub no longer matches the token')
 
 
 def check_legacy_comment(subject, recipient, *outputs):
@@ -64,6 +69,14 @@ def slot_output(binary, serial, slot, timeout):
     recipient = field(identity, "Recipient")
     stub = identity.strip().splitlines()[-1]
     check(re.fullmatch(r"AGE-PLUGIN-YUBIKEY-1[0-9A-Z]+", stub), "missing identity stub")
+    # V2 stores serial/slot (5 bytes), marker, and a 32-byte digest; hybrid
+    # payloads also carry the four-byte v1 tag used by legacy identities.
+    from yubikey_protocol import _decode_identity
+    stub_hrp, stub_payload = _decode_identity(stub)
+    check(stub_hrp == 'age-plugin-yubikey-' and
+          ((len(stub_payload) == 38 and stub_payload[5] == 1) or
+           (len(stub_payload) == 42 and stub_payload[5] == 2)),
+          "identity stub is not a v2 tag or hybrid payload")
     check(listing.strip().splitlines()[-1] == recipient and recipient in err,
           "identity, non-terminal recipient output, and listing disagree")
     check(field(identity, "Serial") == f"{serial}, Slot: {slot}", "wrong serial or slot")
@@ -182,12 +195,18 @@ class Suite:
         identity, listing, stub, recipient = record
         policy = field(identity, 'PIN policy').split()[0]
         stanza_type = 'p256tag' if recipient.startswith('age1tag1') else 'mlkem768p256tag'
+        old_stub = old_identity_stub(stub, 'tag' if stanza_type == 'p256tag' else 'tagpq')
         subject = slot_subject(self.serial, slot, self.timeout)
         legacy = check_legacy_comment(subject, recipient, identity, listing, *other_outputs)
         if prior_recipient is not None and prior_recipient != recipient:
             check(legacy == prior_recipient, 'legacy recipient does not match the saved identity file')
-        exercise(self.binary, stub, recipient, stanza_type, self.serial, None if policy == 'Never' else self.pin,
-                 self.timeout, require_pin=policy == 'Always', legacy=legacy)
+        legacy_eligible = (legacy is not None or
+                           (recipient.startswith('age1tag1') and
+                            b'O=age-plugin-yubikey' not in subject))
+        exercise(self.binary, stub, old_stub, recipient, stanza_type, self.serial,
+                 None if policy == 'Never' else self.pin, self.timeout,
+                 require_pin=policy == 'Always', legacy=legacy,
+                 legacy_eligible=legacy_eligible)
 
     def missing_hybrid_data(self, slot, record):
         name, fingerprint = self.owned[slot]
@@ -244,9 +263,11 @@ def hardware(binary, opts, pin):
             print('PASS prior certificate-seed hybrid: recognized fixture rejected without fallback', flush=True)
         else:
             record = suite.read(slot)
-            check(saved[0] == record[2], 'prior identity stub no longer matches the token')
+            kind = 'tag' if record[3].startswith('age1tag1') else 'tagpq'
+            check_saved_stub(saved[0], record[2], kind)
             suite.round_trip(slot, record, prior_recipient=saved[1])
             print('PASS prior identity file and recipient', flush=True)
+
     else:
         print('SKIP prior identity: no earlier identity file supplied', flush=True)
 

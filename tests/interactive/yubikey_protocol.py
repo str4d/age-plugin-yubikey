@@ -5,9 +5,82 @@ import binascii
 import os
 
 
+_BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _convertbits(data, frombits, tobits, pad):
+    acc = bits = 0
+    out = []
+    for value in data:
+        acc = (acc << frombits) | value
+        bits += frombits
+        while bits >= tobits:
+            bits -= tobits
+            out.append((acc >> bits) & ((1 << tobits) - 1))
+    if pad:
+        if bits:
+            out.append((acc << (tobits - bits)) & ((1 << tobits) - 1))
+    elif bits >= frombits or ((acc << (tobits - bits)) & ((1 << tobits) - 1)):
+        raise ValueError("invalid Bech32 padding")
+    return out
+
+
+def _bech32_polymod(values):
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = ((chk & 0x1ffffff) << 5) ^ value
+        for bit, generator in enumerate((0x3b6a57b2, 0x26508e6d, 0x1ea119fa,
+                                         0x3d4233dd, 0x2a1462b3)):
+            if (top >> bit) & 1:
+                chk ^= generator
+    return chk
+
+
+def _bech32_expand(hrp):
+    return [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+
+
+def _decode_identity(value):
+    value = value.lower()
+    pos = value.rfind('1')
+    check(pos > 0, "invalid identity stub")
+    hrp, chars = value[:pos], value[pos + 1:]
+    check(_bech32_polymod(_bech32_expand(hrp) + [_BECH32.index(c) for c in chars]) == 1,
+          "invalid identity stub checksum")
+    return hrp, bytes(_convertbits([_BECH32.index(c) for c in chars[:-6]], 5, 8, False))
+
+
+def _encode_identity(hrp, payload):
+    data = _convertbits(payload, 8, 5, True)
+    values = _bech32_expand(hrp) + data + [0] * 6
+    polymod = _bech32_polymod(values) ^ 1
+    checksum = [(polymod >> (5 * (5 - i))) & 31 for i in range(6)]
+    return (hrp + '1' + ''.join(_BECH32[value] for value in data + checksum)).upper()
+
+
+def old_identity_stub(identity, kind):
+    hrp, payload = _decode_identity(identity)
+    check(hrp == "age-plugin-yubikey-", "unexpected identity stub prefix")
+    expected_length = 38 if kind == "tag" else 42
+    expected_version = 1 if kind == "tag" else 2
+    check(len(payload) == expected_length and payload[5] == expected_version,
+          "unexpected v2 identity stub format")
+    # v2 keeps serial and slot, then stores its marker and 32-byte digest.
+    # Tag stubs project the first four digest bytes as the legacy tag; hybrid
+    # stubs carry that legacy tag explicitly after the hybrid-recipient digest.
+    legacy_tag = payload[6:10] if kind == "tag" else payload[-4:]
+    return _encode_identity(hrp, payload[:5] + legacy_tag)
+
+
 def check(ok, message):
     if not ok:
         raise AssertionError(message)
+
+
+def check_labels(stanza_type, labels):
+    expected = ['postquantum'] if stanza_type in ('mlkem768p256tag', 'mlkem768p256tagv2') else []
+    check(labels == expected, 'recipient label does not match stanza family')
 
 
 def stanza(header, body=b""):
@@ -50,9 +123,7 @@ async def exchange(binary, machine, commands, timeout, serial=None, pin=None, re
             if args[0] in ("error", "file-key", "recipient-stanza"):
                 replies.append((args, bytes(body)))
                 if args[0] == "recipient-stanza":
-                    expected = "postquantum" if args[2] == "mlkem768p256tag" else None
-                    check(labels == ([expected] if expected else []),
-                          "recipient label does not match stanza family")
+                    check_labels(args[2], labels)
                 response = stanza("ok")
             elif args[0] == "labels":
                 labels = args[1:]
@@ -88,6 +159,13 @@ def run(binary, machine, commands, timeout, **kwargs):
     return asyncio.run(exchange(binary, machine, commands, timeout, **kwargs))
 
 
+def wrapped_stanza(binary, source, key, stanza_type, timeout):
+    wrapped = run(binary, 'recipient-v1', [(source,), ('wrap-file-key', key)], timeout)
+    check(len(wrapped) == 1 and wrapped[0][0][:3] == ['recipient-stanza', '0', stanza_type],
+          f'recipient-v1 did not return a {stanza_type} stanza')
+    return wrapped[0]
+
+
 def exercise_missing_data(binary, identity, recipient, serial, pin, timeout):
     """Verify missing hybrid private data is reported as a stanza error.
 
@@ -99,11 +177,7 @@ def exercise_missing_data(binary, identity, recipient, serial, pin, timeout):
                       b"This YubiKey does not hold the ML-KEM private key for this key slot.")
     for source in ("add-recipient " + recipient, "add-identity " + identity):
         key = os.urandom(16)
-        wrapped = run(binary, "recipient-v1", [(source,), ("wrap-file-key", key)], timeout)
-        check(len(wrapped) == 1 and wrapped[0][0][:3] ==
-              ["recipient-stanza", "0", "mlkem768p256tag"],
-              "recipient-v1 did not return an mlkem768p256tag stanza")
-        args, body = wrapped[0]
+        args, body = wrapped_stanza(binary, source, key, 'mlkem768p256tagv2', timeout)
         replies = run(binary, "identity-v1",
                       [("add-identity " + identity,), (" ".join(args), body)], timeout,
                       serial=serial, pin=pin, require_pin=True)
@@ -111,21 +185,35 @@ def exercise_missing_data(binary, identity, recipient, serial, pin, timeout):
               "identity-v1 did not report missing hybrid private data")
 
 
-def exercise(binary, identity, recipient, stanza_type, serial, pin, timeout, require_pin=False, legacy=None):
-    # The stub should wrap to the preferred recipient. Test the legacy encoding
-    # separately so a working preferred stanza can't mask a broken legacy one.
-    sources = [("add-recipient " + recipient, stanza_type), ("add-identity " + identity, stanza_type)]
-    if legacy is not None:
-        sources.append(("add-recipient " + legacy, "piv-p256"))
-    for source, expected in sources:
+def exercise(binary, identity, old_identity, recipient, stanza_type, serial, pin, timeout,
+             require_pin=False, legacy=None, legacy_eligible=False):
+    # Typed identities write v2 and read the public v1 form. The 9-byte
+    # identity must not match a typed stanza; v0 silently ignores it.
+    for source in ("add-recipient " + recipient, "add-identity " + identity):
         key = os.urandom(16)
-        wrapped = run(binary, "recipient-v1", [(source,), ("wrap-file-key", key)], timeout)
-        check(len(wrapped) == 1 and wrapped[0][0][:3] == ["recipient-stanza", "0", expected],
-              f"recipient-v1 did not return a {expected} stanza")
-        args, body = wrapped[0]
+        args, body = wrapped_stanza(binary, source, key, stanza_type + 'v2', timeout)
         commands = [("add-identity " + identity,), (" ".join(args), body)]
         check(run(binary, "identity-v1", commands, timeout, serial=serial, pin=pin, require_pin=require_pin)
               == [(["file-key", "0"], key)], "identity-v1 did not recover the original file key")
+
+    key = os.urandom(16)
+    args, body = wrapped_stanza(binary, "add-identity " + identity, key, stanza_type + 'v2', timeout)
+    check(not run(binary, 'identity-v1', [("add-identity " + old_identity,),
+                                          (' '.join(args), body)], timeout),
+          'legacy identity did not skip a typed stanza')
+
+    if legacy_eligible:
+        key = os.urandom(16)
+        args, body = wrapped_stanza(binary, "add-identity " + old_identity, key, 'piv-p256', timeout)
+        check(run(binary, "identity-v1", [("add-identity " + old_identity,),
+                                           (" ".join(args), body)], timeout,
+                  serial=serial, pin=pin, require_pin=require_pin) == [(["file-key", "0"], key)],
+              "legacy piv-p256 stanza was not decrypted")
+    else:
+        replies = run(binary, 'recipient-v1', [("add-identity " + old_identity,),
+                                               ('wrap-file-key', key)], timeout)
+        check(len(replies) == 1 and replies[0][0] == ["error", "identity", "0"],
+              'ineligible legacy identity did not return the exact identity error')
     check(not run(binary, "identity-v1", [("add-identity " + identity,),
                   ("recipient-stanza 0 unrelated", b"ignored")], timeout),
           "an unrelated stanza was not ignored")

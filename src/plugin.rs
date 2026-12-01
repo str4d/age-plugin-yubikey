@@ -13,6 +13,9 @@ use crate::{
     piv_p256, Recipient, PLUGIN_NAME,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) struct Handler;
 
 impl PluginHandler for Handler {
@@ -75,17 +78,18 @@ impl RecipientPluginV1 for RecipientPlugin {
     }
 
     fn labels(&mut self) -> HashSet<String> {
-        // `labels` runs before wrapping, so classify stubs without retaining a hardware
-        // handle. An unknown certificate must not advertise a label that could disagree
-        // with the recipient selected during wrapping.
+        // Typed stubs carry their recipient family in their binding, so labels can
+        // be determined without hardware access. Legacy stubs are intentionally
+        // excluded because their family is not encoded.
         let mut families = self
             .recipients
             .iter()
             .map(|recipient| matches!(recipient, Recipient::MlKem768P256Tag(_)))
-            .chain(self.yubikeys.iter().filter_map(|stub| {
-                key::identify_stub(stub)
-                    .map(|recipient| matches!(recipient, Recipient::MlKem768P256Tag(_)))
-            }));
+            .chain(
+                self.yubikeys
+                    .iter()
+                    .filter_map(|stub| (!stub.is_legacy()).then_some(stub.is_hybrid())),
+            );
         let Some(first) = families.next() else {
             self.advertised_pq = false;
             return HashSet::new();
@@ -151,8 +155,8 @@ impl RecipientPluginV1 for RecipientPlugin {
                 .map(|file_key| {
                     self.recipients
                         .iter()
-                        .chain(yk_recipients.iter())
                         .map(|pk| pk.wrap_file_key(&file_key))
+                        .chain(yk_recipients.iter().map(|pk| pk.wrap_file_key(&file_key)))
                         .collect()
                 })
                 .collect())
@@ -195,7 +199,9 @@ impl IdentityPluginV1 for IdentityPlugin {
         let mut file_keys = HashMap::with_capacity(files.len());
 
         // Filter to files / stanzas for which we have matching YubiKeys
-        let mut candidate_stanzas: Vec<(&key::Stub, HashMap<usize, Vec<SupportedStanza>>)> = self
+        // Preserve the original file and stanza indices for reporting decryption errors.
+        type CandidateFiles = HashMap<usize, Vec<(usize, SupportedStanza)>>;
+        let mut candidate_stanzas: Vec<(&key::Stub, CandidateFiles)> = self
             .yubikeys
             .iter()
             .map(|stub| (stub, HashMap::new()))
@@ -215,17 +221,14 @@ impl IdentityPluginV1 for IdentityPlugin {
                 ) {
                     // Only record candidate stanzas for files without structural errors.
                     (Some(Ok(line)), false) => {
-                        // A line will match at most one YubiKey.
-                        if let Some(files) =
-                            candidate_stanzas.iter_mut().find_map(|(stub, files)| {
-                                if line.matches_stub(stub) {
-                                    Some(files)
-                                } else {
-                                    None
-                                }
-                            })
-                        {
-                            files.entry(file).or_default().push(line);
+                        // A legacy and a typed stub can name the same key, and short tags can collide.
+                        for (stub, files) in candidate_stanzas.iter_mut() {
+                            if line.matches_stub(stub) {
+                                files
+                                    .entry(file)
+                                    .or_default()
+                                    .push((stanza_index, line.clone()));
+                            }
                         }
                     }
                     (Some(Err(e)), _) => {
@@ -263,7 +266,14 @@ impl IdentityPluginV1 for IdentityPlugin {
                 > 0
         });
 
-        for (stub, files) in candidate_stanzas.iter() {
+        for (stub, files) in candidate_stanzas.iter_mut() {
+            if files
+                .keys()
+                .all(|file_index| file_keys.contains_key(file_index))
+            {
+                continue;
+            }
+
             let mut conn = match stub.connect(&mut callbacks)? {
                 // The user skipped this YubiKey.
                 Ok(None) => continue,
@@ -281,13 +291,13 @@ impl IdentityPluginV1 for IdentityPlugin {
                 continue;
             }
 
-            for (&file_index, stanzas) in files {
+            for (&file_index, stanzas) in files.iter() {
                 if file_keys.contains_key(&file_index) {
                     // We decrypted this file with an earlier YubiKey.
                     continue;
                 }
 
-                for (stanza_index, line) in stanzas.iter().enumerate() {
+                for &(stanza_index, ref line) in stanzas {
                     match line.unwrap_file_key(&mut conn) {
                         Ok(file_key) => {
                             // We've managed to decrypt this file!
@@ -313,14 +323,15 @@ impl IdentityPluginV1 for IdentityPlugin {
     }
 }
 
-enum SupportedStanza {
+#[derive(Clone)]
+pub(crate) enum SupportedStanza {
     PivP256(piv_p256::RecipientLine),
     P256Tag(p256tag::RecipientLine),
     MlKem768P256Tag(mlkem768p256tag::RecipientLine),
 }
 
 impl SupportedStanza {
-    fn parse(stanza: Stanza) -> Option<Result<Self, ()>> {
+    pub(crate) fn parse(stanza: Stanza) -> Option<Result<Self, ()>> {
         piv_p256::RecipientLine::from_stanza(&stanza)
             .map(|res| res.map(Self::PivP256))
             .or_else(|| {
@@ -334,7 +345,10 @@ impl SupportedStanza {
 
     pub(crate) fn matches_stub(&self, stub: &key::Stub) -> bool {
         match self {
-            SupportedStanza::PivP256(line) => stub.tag == line.tag,
+            SupportedStanza::PivP256(line) => {
+                (stub.is_legacy() || stub.v2_digest(false).is_some())
+                    && stub.short_tag() == line.tag
+            }
             SupportedStanza::P256Tag(line) => line.matches_stub(stub),
             SupportedStanza::MlKem768P256Tag(line) => line.matches_stub(stub),
         }

@@ -1,5 +1,6 @@
 use age_core::primitives::bech32_encode_to_fmt;
 use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+use sha2::Digest;
 
 use std::fmt;
 
@@ -45,6 +46,10 @@ impl Recipient {
     /// Returns the compressed SEC-1 encoding of this recipient.
     pub(crate) fn to_encoded(&self) -> p256::EncodedPoint {
         self.0.to_encoded_point(true)
+    }
+
+    pub(crate) fn stub_digest(&self) -> [u8; 32] {
+        sha2::Sha256::digest(self.to_encoded().as_bytes()).into()
     }
 
     pub(crate) fn tag(&self) -> [u8; TAG_BYTES] {

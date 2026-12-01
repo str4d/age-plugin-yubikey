@@ -35,7 +35,7 @@ class FixtureTests(unittest.TestCase):
 
 class MissingDataProtocolTests(unittest.TestCase):
     def test_requires_stanza_error_not_a_pin_error_or_silent_skip(self):
-        wrapped = [(['recipient-stanza', '0', 'mlkem768p256tag'], b'body')]
+        wrapped = [(['recipient-stanza', '0', 'mlkem768p256tagv2', 'tag', 'enc'], b'body')]
         header = ['error', 'stanza', '0', '0']
         failure = [(header, b'This YubiKey does not hold the ML-KEM private key for this key slot.')]
         generic = [(header, b'Failed to decrypt YubiKey stanza')]

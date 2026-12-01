@@ -7,6 +7,17 @@ from argparse import ArgumentTypeError
 from unittest.mock import Mock, patch
 
 import yubikey_surface as surface
+from yubikey_protocol import _decode_identity, _encode_identity, check_labels, old_identity_stub
+
+
+class LabelTests(unittest.TestCase):
+    def test_only_hybrid_stanzas_use_postquantum_label(self):
+        for kind in ('piv-p256', 'p256tag', 'p256tagv2', 'mlkem768p256tag', 'mlkem768p256tagv2'):
+            expected = ['postquantum'] if kind.startswith('mlkem768') else []
+            with self.subTest(kind=kind):
+                check_labels(kind, expected)
+                with self.assertRaises(AssertionError):
+                    check_labels(kind, [] if expected else ['postquantum'])
 
 
 class SlotArgumentTests(unittest.TestCase):
@@ -18,6 +29,36 @@ class SlotArgumentTests(unittest.TestCase):
         for value in ('', ',4', '4,', '4,,5', '4 5', '4,x', '4,4', '0', '21'):
             with self.subTest(value=value), self.assertRaises(ArgumentTypeError):
                 surface.parse_empty_slots(value)
+
+
+class StubFormatTests(unittest.TestCase):
+    def test_saved_stub_must_match_current_or_legacy_encoding(self):
+        current = _encode_identity('age-plugin-yubikey-', bytes.fromhex(
+            '785634120601') + bytes(range(0x10, 0x30)))
+        legacy = old_identity_stub(current, 'tag')
+        surface.check_saved_stub(current, current, 'tag')
+        surface.check_saved_stub(legacy, current, 'tag')
+        other = _encode_identity('age-plugin-yubikey-', bytes.fromhex(
+            '785634120601') + bytes(range(0x20, 0x40)))
+        with self.assertRaisesRegex(AssertionError, 'no longer matches'):
+            surface.check_saved_stub(other, current, 'tag')
+
+    def test_old_and_separate_v2_stub_formats(self):
+        serial_slot = bytes.fromhex('7856341206')
+        tag_digest = bytes(range(0x10, 0x30))
+        hybrid_digest = bytes(range(0x40, 0x60))
+        hybrid_v1_tag = bytes.fromhex('a1b2c3d4')
+        for payload, kind, expected_old in (
+                (serial_slot + b'\x01' + tag_digest, 'tag', serial_slot + tag_digest[:4]),
+                (serial_slot + b'\x02' + hybrid_digest + hybrid_v1_tag, 'tagpq',
+                 serial_slot + hybrid_v1_tag)):
+            with self.subTest(kind=kind):
+                current = _encode_identity('age-plugin-yubikey-', payload)
+                self.assertEqual(_decode_identity(current)[1], payload)
+                old = old_identity_stub(current, kind)
+                old_payload = _decode_identity(old)[1]
+                self.assertEqual(len(old_payload), 9)
+                self.assertEqual(old_payload, expected_old)
 
 
 class LegacyCommentTests(unittest.TestCase):
@@ -66,6 +107,18 @@ class SuiteTests(unittest.TestCase):
                          'without a committed ownership snapshot')
         cleanup.assert_not_called()
 
+    def test_round_trip_uses_saved_legacy_stub_for_decryption(self):
+        current = _encode_identity('age-plugin-yubikey-', bytes.fromhex(
+            '785634120601') + bytes(range(0x10, 0x30)))
+        saved = old_identity_stub(current, 'tag')
+        identity = '# PIN policy: Never\n# Touch policy: Never\n'
+        record = (identity, identity, current, 'age1tag1test')
+        with patch.object(surface, 'slot_subject', return_value=b''), \
+             patch.object(surface, 'exercise') as exercise:
+            suite = surface.Suite('plugin', '123', 'pin', 2, (5, 6, 0))
+            suite.round_trip(4, record)
+        self.assertEqual(exercise.call_args.args[2], saved)
+
     def run_schedule(self, slots, *, fail_at=None):
         opts = SimpleNamespace(serial='123', timeout=2, empty_slot=slots, prior_identity=None)
         events = []
@@ -95,6 +148,10 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(self.run_schedule([4]), [('cli', 4), ('sealed-replacement', 4), ('missing', 4),
                                                  ('force', 4), ('external', 4), ('clean', 4),
                                                  ('wizard', 4), ('clean', 4)])
+
+    def test_first_slot_cleaned_if_replacement_fails(self):
+        self.assertEqual(self.run_schedule([4], fail_at='sealed-replacement'),
+                         [('cli', 4), ('sealed-replacement', 4), ('clean', 4)])
 
     def test_two_slots_cleaned_even_if_wizard_fails(self):
         self.assertEqual(self.run_schedule([4, 5], fail_at='wizard'), [('cli', 4), ('sealed-replacement', 4),

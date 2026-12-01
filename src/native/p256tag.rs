@@ -13,10 +13,11 @@ use p256::{
     EncodedPoint,
 };
 use rand::rngs::OsRng;
+use sha2::{Digest, Sha256};
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 use yubikey::Certificate;
 
-use super::{stanza_tag, YubiKeyKemPrivateKey};
+use super::{stanza_tag, StanzaVersion, YubiKeyKemPrivateKey};
 use crate::{
     key::{self, Connection},
     recipient::static_tag,
@@ -26,8 +27,21 @@ use crate::{
 pub(crate) const PLUGIN_NAME: &str = "tag";
 const RECIPIENT_PREFIX: bech32::Hrp = bech32::Hrp::parse_unchecked("age1tag");
 
-const P256TAG_RECIPIENT_TAG: &str = "p256tag";
-const P256TAG_SALT: &str = "age-encryption.org/p256tag";
+impl StanzaVersion {
+    pub(super) fn p256tag_recipient_tag(self) -> &'static str {
+        match self {
+            Self::V1 => "p256tag",
+            Self::V2 => "p256tagv2",
+        }
+    }
+
+    pub(super) fn p256tag_salt(self) -> &'static str {
+        match self {
+            Self::V1 => "age-encryption.org/p256tag",
+            Self::V2 => "age-encryption.org/p256tagv2",
+        }
+    }
+}
 
 const TAG_BYTES: usize = 4;
 /// Per [RFC 9180 section 7.1.1]:
@@ -110,37 +124,57 @@ impl Recipient {
         self.compressed
     }
 
+    pub(crate) fn stub_digest(&self) -> [u8; 32] {
+        Sha256::digest(self.compressed.as_bytes()).into()
+    }
+
     pub(crate) fn static_tag(&self) -> [u8; TAG_BYTES] {
         static_tag(self.compressed.as_bytes())
     }
 
+    pub(super) fn stanza_tag(
+        &self,
+        enc: &<Kem as hpke::Kem>::EncappedKey,
+        version: StanzaVersion,
+    ) -> [u8; TAG_BYTES] {
+        match version {
+            StanzaVersion::V1 => tag(enc, &self.static_tag(), version),
+            StanzaVersion::V2 => tag(enc, &Sha256::digest(self.compressed.as_bytes()), version),
+        }
+    }
+
     pub(crate) fn wrap_file_key(&self, file_key: &FileKey) -> RecipientLine {
+        let version = StanzaVersion::V2;
         let (enc, ct) = hpke_seal::<Kem, _>(
             &self.pk_recip,
-            P256TAG_SALT.as_bytes(),
+            version.p256tag_salt().as_bytes(),
             file_key.expose_secret(),
             &mut OsRng,
         );
 
         RecipientLine {
-            tag: tag(&enc, self.static_tag()),
+            version,
+            tag: self.stanza_tag(&enc, version),
             enc,
             ct,
         }
     }
 }
 
-fn tag(enc: &<Kem as hpke::Kem>::EncappedKey, static_tag: [u8; TAG_BYTES]) -> [u8; TAG_BYTES] {
-    let ikm = enc
-        .to_bytes()
-        .into_iter()
-        .chain(static_tag)
-        .collect::<Vec<u8>>();
+fn tag(
+    enc: &<Kem as hpke::Kem>::EncappedKey,
+    recipient_hash: &[u8],
+    version: StanzaVersion,
+) -> [u8; TAG_BYTES] {
+    let mut ikm = enc.to_bytes().to_vec();
+    ikm.extend_from_slice(recipient_hash);
 
-    stanza_tag(&ikm, P256TAG_SALT)
+    stanza_tag(&ikm, version.p256tag_salt())
 }
 
+#[derive(Clone)]
 pub(crate) struct RecipientLine {
+    version: StanzaVersion,
     tag: [u8; TAG_BYTES],
     enc: <Kem as hpke::Kem>::EncappedKey,
     ct: Vec<u8>,
@@ -149,7 +183,7 @@ pub(crate) struct RecipientLine {
 impl From<RecipientLine> for Stanza {
     fn from(r: RecipientLine) -> Self {
         Stanza {
-            tag: P256TAG_RECIPIENT_TAG.to_owned(),
+            tag: r.version.p256tag_recipient_tag().to_owned(),
             args: vec![
                 BASE64_STANDARD_NO_PAD.encode(r.tag),
                 BASE64_STANDARD_NO_PAD.encode(r.enc.to_bytes()),
@@ -161,9 +195,11 @@ impl From<RecipientLine> for Stanza {
 
 impl RecipientLine {
     pub(crate) fn from_stanza(s: &Stanza) -> Option<Result<Self, ()>> {
-        if s.tag != P256TAG_RECIPIENT_TAG {
-            return None;
-        }
+        let version = match s.tag.as_str() {
+            "p256tag" => StanzaVersion::V1,
+            "p256tagv2" => StanzaVersion::V2,
+            _ => return None,
+        };
 
         let (tag, enc) = match &s.args[..] {
             [encoded_tag, encoded_enc] => (
@@ -176,6 +212,7 @@ impl RecipientLine {
 
         Some(match (tag, enc) {
             (Some(tag), Some(epk_bytes)) => Ok(RecipientLine {
+                version,
                 tag,
                 enc: epk_bytes,
                 ct: s.body.clone(),
@@ -186,10 +223,27 @@ impl RecipientLine {
     }
 
     pub(crate) fn matches_stub(&self, stub: &key::Stub) -> bool {
-        self.tag == tag(&self.enc, stub.tag)
+        match self.version {
+            StanzaVersion::V1 => {
+                stub.v2_digest(false).is_some()
+                    && self.tag == tag(&self.enc, &stub.short_tag(), self.version)
+            }
+            StanzaVersion::V2 => stub
+                .v2_digest(false)
+                .is_some_and(|digest| self.tag == tag(&self.enc, digest, self.version)),
+        }
     }
 
     pub(crate) fn unwrap_file_key(&self, conn: &mut Connection) -> Result<FileKey, ()> {
+        self.unwrap_file_key_internal::<YubiKeyDhP256HkdfSha256>(&YubiKeyKemPrivateKey::new(conn))
+    }
+
+    pub(super) fn unwrap_file_key_internal<
+        K: hpke::Kem<EncappedKey = <Kem as hpke::Kem>::EncappedKey>,
+    >(
+        &self,
+        sk_recip: &K::PrivateKey,
+    ) -> Result<FileKey, ()> {
         // > The identity implementation [...] MUST check that the body length is exactly
         // > 32 bytes before attempting to decrypt it, to mitigate partitioning oracle
         // > attacks.
@@ -197,14 +251,12 @@ impl RecipientLine {
             return Err(());
         }
 
-        let sk_recip = YubiKeyKemPrivateKey::new(conn);
-
         // A failure to decrypt is fatal, because we assume that we won't
         // encounter 32-bit collisions on the key tag embedded in the header.
-        hpke_open::<YubiKeyDhP256HkdfSha256>(
+        hpke_open::<K>(
             &self.enc,
-            &sk_recip,
-            P256TAG_SALT.as_bytes(),
+            sk_recip,
+            self.version.p256tag_salt().as_bytes(),
             &self.ct,
         )
         .map_err(|_| ())
