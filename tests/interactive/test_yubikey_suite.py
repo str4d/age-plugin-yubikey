@@ -51,6 +51,20 @@ class LegacyCommentTests(unittest.TestCase):
 
 
 class SuiteTests(unittest.TestCase):
+    def test_partial_replacement_reports_generation_and_cleanup_failure(self):
+        suite = surface.Suite('plugin', '123', 'fakepin', 2, (5, 7, 1))
+        with patch('yubikey_surface.preflight'), \
+             patch('yubikey_provision.has_certificate_object', return_value=True), \
+             patch.object(suite, 'snapshot', side_effect=AssertionError('old certificate')), \
+             patch('yubikey_surface.cleanup_owned', side_effect=AssertionError('key mismatch')), \
+             self.assertRaises(RuntimeError) as caught:
+            with suite.track(2):
+                suite.owned[2] = ('cli', b'old fingerprint')
+                suite.pending[2] = 'force'
+                raise AssertionError('generation failed after the signing PIN')
+        self.assertEqual(str(caught.exception), 'generation failed after the signing PIN\n'
+                         'CLEANUP FAILED (slot 2): key mismatch')
+
     def run_schedule(self, slots, *, fail_at=None):
         opts = SimpleNamespace(serial='123', timeout=2, empty_slot=slots, prior_identity=None)
         events = []

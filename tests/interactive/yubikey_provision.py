@@ -93,17 +93,23 @@ def generate(binary, serial, slot, name, pin_policy, touch_policy, pin, timeout,
                           dimensions=(40, 240), echo=False)
     try:
         prompt = "Enter PIN for YubiKey with serial " + serial
+        stage = 'waiting for the management PIN prompt'
         child.expect_exact(prompt + " (default is 123456):")
         child.sendline(pin)
+        stage = 'after the management PIN'
         if pin_policy == "always":
+            stage = 'waiting for the certificate-signing PIN prompt'
             child.expect_exact(prompt + ":")
             child.sendline(pin)
+            stage = 'after the certificate-signing PIN'
         child.expect(pexpect.EOF)
         output = child.before
         child.close()
-        check(child.exitstatus == 0, f"generation failed in slot {slot}")
+        status = f'signal {child.signalstatus}' if child.signalstatus else f'exit {child.exitstatus}'
+        check(child.exitstatus == 0, f'generation failed in slot {slot} ({stage}; {status})')
         return output.replace("\r", "")
-    except (pexpect.EOF, pexpect.TIMEOUT):
-        raise AssertionError(f"unexpected generation dialogue in slot {slot}; no PIN retry attempted") from None
+    except (pexpect.EOF, pexpect.TIMEOUT) as error:
+        reason = 'timed out' if isinstance(error, pexpect.TIMEOUT) else 'unexpected EOF'
+        raise AssertionError(f'generation in slot {slot}: {reason} {stage}; no PIN retry attempted') from None
     finally:
         child.close(force=True)
