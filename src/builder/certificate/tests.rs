@@ -182,6 +182,15 @@ fn certificate_with_subject_string_tags(tags: [x509_cert::der::Tag; 3]) -> Certi
 }
 
 #[test]
+fn legacy_routing_version_cutoff_is_exact() {
+    assert!(util::is_pre_p256tag_version(Some("0.5.9")));
+    assert!(!util::is_pre_p256tag_version(Some("0.6.0")));
+    assert!(!util::is_pre_p256tag_version(Some("1.0.0")));
+    assert!(!util::is_pre_p256tag_version(Some("not-a-version")));
+    assert!(!util::is_pre_p256tag_version(None));
+}
+
+#[test]
 fn generated_subject_matches_released_attribute_oids() {
     let cert = certificate_with_subject_string_tags([x509_cert::der::Tag::Utf8String; 3]);
     assert_eq!(

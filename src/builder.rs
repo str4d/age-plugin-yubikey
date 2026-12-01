@@ -198,7 +198,7 @@ impl IdentityBuilder {
 
         let name = self
             .name
-            .unwrap_or(format!("age identity {}", hex::encode(stub.tag)));
+            .unwrap_or(format!("age identity {}", hex::encode(stub.short_tag())));
 
         if policies.pin == PinPolicy::Always && identity_type == IdentityType::Tag {
             // We need to enter the PIN again.

@@ -13,6 +13,7 @@ use p256::{
     EncodedPoint,
 };
 use rand::rngs::OsRng;
+use sha2::{Digest, Sha256};
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 use yubikey::Certificate;
 
@@ -110,6 +111,10 @@ impl Recipient {
         self.compressed
     }
 
+    pub(crate) fn stub_digest(&self) -> [u8; 32] {
+        Sha256::digest(self.compressed.as_bytes()).into()
+    }
+
     pub(crate) fn static_tag(&self) -> [u8; TAG_BYTES] {
         static_tag(self.compressed.as_bytes())
     }
@@ -140,6 +145,7 @@ fn tag(enc: &<Kem as hpke::Kem>::EncappedKey, static_tag: [u8; TAG_BYTES]) -> [u
     stanza_tag(&ikm, P256TAG_SALT)
 }
 
+#[derive(Clone)]
 pub(crate) struct RecipientLine {
     tag: [u8; TAG_BYTES],
     enc: <Kem as hpke::Kem>::EncappedKey,
@@ -186,7 +192,7 @@ impl RecipientLine {
     }
 
     pub(crate) fn matches_stub(&self, stub: &key::Stub) -> bool {
-        self.tag == tag(&self.enc, stub.tag)
+        self.tag == tag(&self.enc, stub.short_tag())
     }
 
     pub(crate) fn unwrap_file_key(&self, conn: &mut Connection) -> Result<FileKey, ()> {

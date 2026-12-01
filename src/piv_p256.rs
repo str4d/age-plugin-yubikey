@@ -25,7 +25,7 @@ const ENCRYPTED_FILE_KEY_BYTES: usize = 32;
 /// The ephemeral key bytes in a piv-p256 stanza.
 ///
 /// The bytes contain a compressed SEC-1 encoding of a valid point.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct EphemeralKeyBytes(p256::EncodedPoint);
 
 impl EphemeralKeyBytes {
@@ -57,7 +57,7 @@ impl EphemeralKeyBytes {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RecipientLine {
     pub(crate) tag: [u8; TAG_BYTES],
     pub(crate) epk_bytes: EphemeralKeyBytes,

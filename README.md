@@ -100,6 +100,12 @@ output to a file. On a Unix system like macOS or Ubuntu:
 $ age-plugin-yubikey --identity --slot SLOT > yubikey-identity.txt
 ```
 
+Identity files written by `age-plugin-yubikey 0.5.x` and earlier do not record
+the recipient type of the identity. They continue to decrypt files encrypted
+to `age1yubikey1..` recipients, but cannot decrypt files encrypted to
+`age1tag1..` or `age1tagpq1..` recipients. Regenerate the identity file as above
+to obtain one that can.
+
 ## Usage
 
 The age recipients contained in all connected YubiKeys can be printed on

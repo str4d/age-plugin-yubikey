@@ -27,6 +27,7 @@ use crate::{
     fl,
     native::{mlkem768p256tag, p256tag},
     piv_data::SlotDataClassification,
+    piv_p256,
     recipient::TAG_BYTES,
     util::{otp_serial_prefix, Metadata, POLICY_EXTENSION_OID},
     Recipient, IDENTITY_PREFIX,
@@ -574,12 +575,23 @@ pub(crate) fn identify_recipient(cert: &Certificate) -> Option<Recipient> {
     p256tag::Recipient::from_certificate(cert).map(Recipient::P256Tag)
 }
 
-/// Best-effort classification of a stub without retaining a hardware connection.
-pub(crate) fn identify_stub(stub: &Stub) -> Option<Recipient> {
-    let mut yubikey = open(Some(stub.serial)).ok()?;
-    let cert = Certificate::read(&mut yubikey, SlotId::Retired(stub.slot)).ok()?;
-    let recipient = checked_recipient(&mut yubikey, SlotId::Retired(stub.slot), &cert)?;
-    (recipient.static_tag() == stub.tag).then_some(recipient)
+/// Resolves a legacy stub to the original untagged P-256 recipient.
+///
+/// Legacy stubs carry only a short tag. Plugin-generated certificates must be
+/// from before tagged P-256 recipients were introduced; external certificates
+/// remain compatible when they contain no plugin version.
+fn identify_legacy_recipient(cert: &Certificate) -> Option<Recipient> {
+    let (_, version) = crate::util::extract_name_and_version(&cert.cert, true)?;
+    if version.is_some() && !crate::util::is_pre_p256tag_version(version.as_deref()) {
+        return None;
+    }
+    match identify_recipient(cert)? {
+        Recipient::P256Tag(recipient) => {
+            piv_p256::Recipient::from_bytes(recipient.to_compressed().as_bytes())
+                .map(Recipient::PivP256)
+        }
+        _ => None,
+    }
 }
 
 /// Returns an iterator of keys that are occupying plugin-compatible slots, along with the
@@ -610,12 +622,51 @@ pub(crate) fn list_compatible(
         .into_iter())
 }
 
-/// A reference to an age key stored in a YubiKey.
-#[derive(Debug)]
+/// Identifies the expected recipient in the slot. Versions describe the stub, not the stanza.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StubBinding {
+    /// Implicit version 0: only the short tag is known, not the recipient type.
+    Legacy([u8; TAG_BYTES]),
+    /// Version 1: SHA-256 of the compressed P-256 point. Its prefix is the v1 short tag.
+    Tag([u8; 32]),
+    /// Version 2: a hybrid-only identity.
+    TagPq {
+        /// SHA-256 of the ML-KEM public key followed by the uncompressed P-256 point.
+        hybrid: [u8; 32],
+        /// First four bytes of SHA-256 of the uncompressed point alone. This lets us
+        /// recognize v1 hybrid stanzas without reading the slot certificate.
+        p256_tag: [u8; TAG_BYTES],
+    },
+}
+
+impl StubBinding {
+    fn for_recipient(recipient: &Recipient) -> Self {
+        match recipient {
+            Recipient::PivP256(r) => Self::Tag(r.stub_digest()),
+            Recipient::P256Tag(r) => Self::Tag(r.stub_digest()),
+            Recipient::MlKem768P256Tag(r) => Self::TagPq {
+                hybrid: r.stub_digest(),
+                p256_tag: r.static_tag(),
+            },
+        }
+    }
+
+    fn matches(&self, recipient: &Recipient) -> bool {
+        match self {
+            Self::Legacy(tag) => recipient.static_tag() == *tag,
+            _ => self == &Self::for_recipient(recipient),
+        }
+    }
+}
+
+/// A reference to an age key stored in a YubiKey. The `AGE-PLUGIN-YUBIKEY-` payload
+/// is a four-byte little-endian serial number, a PIV slot byte, and the binding.
+/// A legacy binding is just the short tag; a typed binding starts with its version byte.
+#[derive(Clone, Debug)]
 pub struct Stub {
     pub(crate) serial: Serial,
     pub(crate) slot: RetiredSlotId,
-    pub(crate) tag: [u8; TAG_BYTES],
+    binding: StubBinding,
     pub(crate) identity_index: usize,
 }
 
@@ -636,15 +687,14 @@ impl PartialEq for Stub {
 }
 
 impl Stub {
-    /// Returns a key stub and recipient for this `(Serial, SlotId, PublicKey)` tuple.
-    ///
-    /// Does not check that the `PublicKey` matches the given `(Serial, SlotId)` tuple;
-    /// this is checked at decryption time.
+    /// Builds a typed stub without accessing the token. `connect` checks the
+    /// binding against the slot certificate before using the key.
     pub(crate) fn new(serial: Serial, slot: RetiredSlotId, recipient: &Recipient) -> Self {
+        let binding = StubBinding::for_recipient(recipient);
         Stub {
             serial,
             slot,
-            tag: recipient.static_tag(),
+            binding,
             identity_index: 0,
         }
     }
@@ -653,21 +703,61 @@ impl Stub {
         if bytes.len() < 9 {
             return None;
         }
-        let serial = Serial::from(u32::from_le_bytes(bytes[0..4].try_into().unwrap()));
+        let serial = Serial::from(u32::from_le_bytes(bytes[0..4].try_into().ok()?));
         let slot: RetiredSlotId = bytes[4].try_into().ok()?;
+        // A four-byte binding is always a legacy tag, even if it starts with 1 or 2.
+        let binding = match &bytes[5..] {
+            tag if tag.len() == TAG_BYTES => StubBinding::Legacy(tag.try_into().ok()?),
+            [1, digest @ ..] => StubBinding::Tag(digest.try_into().ok()?),
+            [2, rest @ ..] if rest.len() == 32 + TAG_BYTES => StubBinding::TagPq {
+                hybrid: rest[..32].try_into().ok()?,
+                p256_tag: rest[32..].try_into().ok()?,
+            },
+            _ => return None,
+        };
         Some(Stub {
             serial,
             slot,
-            tag: bytes[5..9].try_into().unwrap(),
+            binding,
             identity_index,
         })
     }
 
+    pub(crate) fn short_tag(&self) -> [u8; TAG_BYTES] {
+        match self.binding {
+            StubBinding::Legacy(tag) | StubBinding::TagPq { p256_tag: tag, .. } => tag,
+            StubBinding::Tag(digest) => digest[..TAG_BYTES].try_into().unwrap(),
+        }
+    }
+
+    pub(crate) fn is_legacy(&self) -> bool {
+        matches!(self.binding, StubBinding::Legacy(_))
+    }
+
+    pub(crate) fn is_tagged(&self) -> bool {
+        matches!(self.binding, StubBinding::Tag(_))
+    }
+
+    pub(crate) fn is_hybrid(&self) -> bool {
+        matches!(self.binding, StubBinding::TagPq { .. })
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(9);
+        let mut bytes = Vec::new();
         bytes.extend_from_slice(&self.serial.0.to_le_bytes());
         bytes.push(self.slot.into());
-        bytes.extend_from_slice(&self.tag);
+        match self.binding {
+            StubBinding::Legacy(tag) => bytes.extend_from_slice(&tag),
+            StubBinding::Tag(digest) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&digest);
+            }
+            StubBinding::TagPq { hybrid, p256_tag } => {
+                bytes.push(2);
+                bytes.extend_from_slice(&hybrid);
+                bytes.extend_from_slice(&p256_tag);
+            }
+        }
         bytes
     }
 
@@ -792,8 +882,15 @@ impl Stub {
         let (cert, pk) = match Certificate::read(&mut yubikey, SlotId::Retired(self.slot))
             .ok()
             .and_then(|cert| {
-                let recipient = checked_recipient(&mut yubikey, SlotId::Retired(self.slot), &cert)?;
-                (recipient.static_tag() == self.tag).then_some((cert, recipient))
+                // Validate the certificate and slot binding exactly once before any
+                // compatibility conversion or typed binding check.
+                let checked = checked_recipient(&mut yubikey, SlotId::Retired(self.slot), &cert)?;
+                let recipient = if self.is_legacy() {
+                    identify_legacy_recipient(&cert)?
+                } else {
+                    checked
+                };
+                self.binding.matches(&recipient).then_some((cert, recipient))
             }) {
             Some(pk) => pk,
             None => {
@@ -997,7 +1094,7 @@ mod tests {
 
     use yubikey::{piv::AlgorithmId, piv::ManagementAlgorithmId, piv::RetiredSlotId, Serial};
 
-    use super::{metadata_matches, open_with_agent_retry, Stub};
+    use super::{metadata_matches, open_with_agent_retry, Stub, StubBinding};
 
     fn sharing_violation() -> yubikey::Error {
         yubikey::Error::PcscError {
@@ -1127,9 +1224,7 @@ mod tests {
             &expected,
         )
         .unwrap());
-        assert!(
-            !metadata_matches(ManagementAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap()
-        );
+        assert!(!metadata_matches(ManagementAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap());
         assert!(!metadata_matches(
             ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
             Some(&[4, 5, 6]),
@@ -1138,18 +1233,66 @@ mod tests {
         .unwrap());
     }
 
-    #[test]
-    fn stub_round_trip() {
-        let stub = Stub {
+    fn stub(binding: StubBinding) -> Stub {
+        Stub {
             serial: Serial::from(42),
             slot: RetiredSlotId::R1,
-            tag: [7; 4],
+            binding,
             identity_index: 0,
-        };
+        }
+    }
 
-        let encoded = stub.to_bytes();
-        assert_eq!(Stub::from_bytes(&[], 0), None);
-        assert_eq!(Stub::from_bytes(&encoded, 0), Some(stub));
-        assert_eq!(Stub::from_bytes(&encoded[..encoded.len() - 1], 0), None);
+    #[test]
+    fn stub_round_trips_all_wire_formats() {
+        let stubs = [
+            stub(StubBinding::Legacy([7; 4])),
+            stub(StubBinding::Tag([8; 32])),
+            stub(StubBinding::TagPq {
+                hybrid: [9; 32],
+                p256_tag: [10; 4],
+            }),
+        ];
+        let lengths = [9, 38, 42];
+        for (stub, length) in stubs.iter().zip(lengths) {
+            let encoded = stub.to_bytes();
+            assert_eq!(encoded.len(), length);
+            match length {
+                9 => assert_eq!(encoded[5..], [7; 4]),
+                38 => {
+                    assert_eq!(encoded[5], 1);
+                    assert_eq!(encoded[6..], [8; 32]);
+                }
+                42 => {
+                    assert_eq!(encoded[5], 2);
+                    assert_eq!(encoded[6..38], [9; 32]);
+                    assert_eq!(encoded[38..], [10; 4]);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                Stub::from_bytes(&encoded, 0),
+                Some(Stub {
+                    identity_index: 0,
+                    ..(*stub).clone()
+                })
+            );
+            assert_eq!(Stub::from_bytes(&encoded[..encoded.len() - 1], 0), None);
+        }
+    }
+
+    #[test]
+    fn stub_requires_exact_lengths() {
+        let mut payload = [0; 70];
+        payload[4] = RetiredSlotId::R1.into();
+        for version in [0, 1, 2, 3, 255] {
+            payload[5] = version;
+            for len in 0..=payload.len() {
+                assert_eq!(
+                    Stub::from_bytes(&payload[..len], 0).is_some(),
+                    len == 9 || matches!((version, len), (1, 38) | (2, 42)),
+                    "version {version}, length {len}"
+                );
+            }
+        }
     }
 }

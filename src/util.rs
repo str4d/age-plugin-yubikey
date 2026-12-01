@@ -315,15 +315,18 @@ impl Metadata {
     /// Returns `true` if this identity was generated with an `age-plugin-yubikey` version
     /// before `p256tag` was added (and became the default).
     pub(crate) fn is_pre_p256tag(&self) -> bool {
-        self.version
-            .as_ref()
-            .and_then(|version| version.split_once('.'))
-            .and_then(|(major, rest)| rest.split_once('.').map(|(minor, _)| (major, minor)))
-            .is_some_and(|(major, minor)| {
-                // `p256tag` added in v0.6.0
-                major == "0" && minor.parse::<u8>().is_ok_and(|minor| minor < 6)
-            })
+        is_pre_p256tag_version(self.version.as_deref())
     }
+}
+
+pub(crate) fn is_pre_p256tag_version(version: Option<&str>) -> bool {
+    version
+        .and_then(|version| version.split_once('.'))
+        .and_then(|(major, rest)| rest.split_once('.').map(|(minor, _)| (major, minor)))
+        .is_some_and(|(major, minor)| {
+            // `p256tag` added in v0.6.0
+            major == "0" && minor.parse::<u8>().is_ok_and(|minor| minor < 6)
+        })
 }
 
 impl fmt::Display for Metadata {

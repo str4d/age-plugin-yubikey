@@ -668,7 +668,7 @@ fn main() -> Result<(), Error> {
             .with_prompt(fl!("cli-setup-identity-file-name"))
             .default(format!(
                 "age-yubikey-identity-{}.txt",
-                hex::encode(stub.tag)
+                hex::encode(stub.short_tag())
             ))
             .report(true)
             .interact_text()?;
