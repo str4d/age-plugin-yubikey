@@ -1,11 +1,11 @@
 # End-to-end YubiKey tests
 
 Run the suite from the repository root on Linux or macOS with a dedicated test
-YubiKey, `ykman` 5.9.x, `openssl`, Python 3.9+, and `pexpect`:
+YubiKey, `ykman` 5.9.x, `openssl`, and Python with `pexpect`, `cryptography`, and `bech32`:
 
 ```sh
 cargo build --locked
-python3 -m venv .venv && .venv/bin/pip install pexpect  # first run only
+python3 -m venv .venv && .venv/bin/pip install pexpect bech32 'cryptography>=50'
 .venv/bin/python tests/interactive/yubikey_surface.py --provision \
     --serial "$SERIAL" --empty-slot 4
 ```
@@ -15,7 +15,10 @@ Connect only that token and close other provisioning tools. The token must have
 a non-default PIV PIN and a PIN-protected TDES management key. The runner asks
 for the PIN once (or reads `YUBIKEY_TEST_PIN`) and handles the CLI, wizard, and
 plugin prompts. **Touch the YubiKey when it blinks.** The runner does not reset
-the token or change credentials. Only use a binary you trust with its PIN.
+the token or change credentials. **Hybrid provisioning may initialize the shared
+sealing key in the PIN-protected Cardholder Iris Images object.** This key
+remains on the token after cleanup; do not run another provisioner concurrently.
+Only use a binary you trust with the test token and its PIN.
 
 ## What runs
 
@@ -27,7 +30,15 @@ the token or change credentials. Only use a binary you trust with its PIN.
 - Drive wizard cancellation, export an existing identity, and decline and
   approve overwriting an identity file in a temporary directory.
 - Check that CLI generation defaults to a hybrid `age1tagpq1…` recipient.
-  Force-replace **only that test identity** with `--type tag`, PIN `always` and
+  Check that its certificate carries the ML-KEM public key and its slot data
+  object contains a sealed private key bound to the certificate's P-256 key.
+  Force-replace it with an explicit `--type tagpq`, PIN `always` identity and
+  repeat those checks. With two slots, generate a second sealed identity and
+  decrypt with the first again to check that the token-wide sealing key was reused.
+- Remove the test identity's private data object, leaving its certificate and
+  P-256 key intact. Listing and wrapping with either the recipient or the stub
+  must still work, but unwrapping the resulting hybrid stanza must fail.
+- Force-replace **only that test identity** with `--type tag`, PIN `always` and
   touch `cached` (or `always` on firmware without `cached`). Check that its
   new `age1tag1…` recipient and its identity stub both produce `p256tag` stanzas.
   Check the `Legacy recipient` comment against the slot certificate: it must
@@ -37,7 +48,8 @@ the token or change credentials. Only use a binary you trust with its PIN.
   only `--list-all` or explicit-slot selection includes it. No pre-existing
   external certificate is needed.
 - Generate a new hybrid identity through the wizard with `--type tagpq` and
-  `never`/`never`. For each
+  `never`/`never`; check that its slot object contains the plaintext ML-KEM seed
+  rather than a sealed entry. For each
   identity, wrap random file keys via both the public recipient and the identity
   stub, then decrypt them. Also check that unrelated stanzas are ignored.
 
@@ -47,7 +59,10 @@ identity from an earlier build, pass `--prior-identity PATH`; it must describe
 a different slot on the selected token and is never written. If its saved
 recipient is `age1yubikey1…` and the slot now lists `age1tag1…`, the suite wraps
 a file key to the saved recipient and decrypts the resulting `piv-p256` stanza
-with the saved identity. The runner prints
+with the saved identity. If the slot certificate contains the earlier experimental
+ML-KEM seed extension, the suite instead checks that the fixture matches that
+key and that explicit `--list` and `--identity` reject it without a P-256 fallback.
+The runner prints
 `RUN`, `PASS`, `SKIP`, and `CLEAN` results. `--binary PATH` selects a different
 binary; the default is `target/debug/age-plugin-yubikey`.
 
@@ -58,7 +73,10 @@ available. Generation may replace a certificate-less private key in a slot
 you authorize. Teardown deletes the test certificate and verifies its absence;
 it does not try to delete the private key. On **5.7 and later**, both key and
 certificate must be absent before the test, and both are removed afterward.
-A present but invalid certificate never counts as an empty slot.
+A present but invalid certificate never counts as an empty slot. On either
+firmware, a disposable slot must also have no associated PIV data object before
+provisioning. Cleanup removes the test slot's data object before removing its
+certificate; it does not remove the token-wide sealing key.
 
 Teardown runs after success and on test exceptions. It checks the test
 certificate's name and fingerprint before deleting anything and does not

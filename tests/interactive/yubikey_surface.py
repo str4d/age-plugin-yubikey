@@ -12,9 +12,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from yubikey_cleanup import authenticated_ykman, cleanup_owned, openssl, owned_snapshot, slot_subject
+from yubikey_cleanup import (authenticated_ykman, cleanup_owned, openssl, owned_snapshot,
+                             read_cert_der, read_slot_data, remove_owned_slot_data, slot_subject)
+from yubikey_hybrid import check_hybrid_storage
 from yubikey_provision import first_free_slot, generate, preflight, preflight_device, ykman
-from yubikey_protocol import check, exercise
+from yubikey_protocol import check, exercise, exercise_missing_data
 
 
 def cli(binary, args, timeout, error=None):
@@ -75,7 +77,7 @@ class Suite:
     def __init__(self, binary, serial, pin, timeout, version):
         self.binary, self.serial, self.pin = binary, serial, pin
         self.timeout, self.version = timeout, version
-        self.owned = {}  # slot -> (unique certificate CN, fingerprint of that certificate)
+        self.owned = {}  # slot -> (unique certificate CN, (certificate digest, data-object digest))
         self.pending = {}  # expected CN if generation fails before we capture the new certificate
         self.nonce = secrets.token_hex(12)
 
@@ -87,8 +89,7 @@ class Suite:
 
     @contextmanager
     def track(self, slot):
-        # Register the intended slot before generation. On a partial write recover
-        # only a certificate bearing the name chosen by this invocation.
+        # Establish that all per-slot objects were empty before allowing writes.
         preflight(self.serial, [slot], self.timeout, self.version)
         try:
             yield
@@ -105,17 +106,13 @@ class Suite:
         entry = self.owned.pop(slot, None)
         pending = self.pending.pop(slot, None)
         if pending is not None:
+            # A partially completed generation has no committed ownership snapshot.
+            # Never adopt by CN alone: the certificate, key, and object binding may
+            # belong to an unrelated or previously existing identity.
             from yubikey_provision import has_certificate_object
-            if has_certificate_object(self.serial, slot, self.timeout):
-                try:
-                    entry = (pending, self.snapshot(slot, pending))
-                except AssertionError:
-                    # A failed --force may have left the previous test identity intact.
-                    # cleanup_owned must still match its recorded fingerprint and key.
-                    if entry is None:
-                        raise
-            else:
-                entry = None
+            check(not has_certificate_object(self.serial, slot, self.timeout),
+                  f'slot {slot}: interrupted generation left data without a committed ownership snapshot')
+            entry = None
         if entry is not None:
             name, fingerprint = entry
             cleanup_owned(self.serial, slot, name, fingerprint, self.pin, self.timeout, self.version)
@@ -155,6 +152,12 @@ class Suite:
             check(field(identity, label).split()[0].lower() == expected, f"wrong {label}")
         if replace:
             check(stub != old_stub and recipient != old_recipient, "--force did not replace the key")
+        data = read_slot_data(self.serial, slot, self.timeout)
+        if identity_type == 'tag':
+            check(data is None, 'a non-hybrid key was generated with unexpected slot data')
+        else:
+            check(data is not None, 'hybrid generation did not write a slot data object')
+            check_hybrid_storage(read_cert_der(self.serial, slot, self.timeout), data, policy or 'once')
         self.check_lists(record)
         cli(self.binary, ["--generate", "--serial", self.serial, "--slot", str(slot)], self.timeout, "is not empty")
         self.round_trip(slot, record, output)
@@ -185,6 +188,15 @@ class Suite:
             check(legacy == prior_recipient, 'legacy recipient does not match the saved identity file')
         exercise(self.binary, stub, recipient, stanza_type, self.serial, None if policy == 'Never' else self.pin,
                  self.timeout, require_pin=policy == 'Always', legacy=legacy)
+
+    def missing_hybrid_data(self, slot, record):
+        name, fingerprint = self.owned[slot]
+        remove_owned_slot_data(self.serial, slot, name, fingerprint, self.pin, self.timeout, self.version)
+        self.owned[slot] = (name, self.snapshot(slot, name))
+        check(self.read(slot) == record, 'removing private data changed the public identity or recipient')
+        self.check_lists(record)
+        exercise_missing_data(self.binary, record[2], record[3], self.serial, self.pin, self.timeout)
+        print('PASS missing hybrid data: listing and wrapping still work; decryption fails', flush=True)
 
     def external_certificate(self, slot, record):
         # Reissue only our own test certificate with a non-plugin subject. Supply
@@ -220,11 +232,21 @@ def hardware(binary, opts, pin):
         loc = re.fullmatch(r'(\d+), Slot: (\d+)', field(prior, 'Serial'))
         check(loc and loc[1] == serial and 1 <= int(loc[2]) <= 20 and int(loc[2]) not in allowed,
               'prior fixture must refer to a separate existing slot on the selected device')
-        record = suite.read(int(loc[2]))
-        saved_recipient = field(prior, 'Recipient')
-        check(prior.strip().splitlines()[-1] == record[2], 'prior identity stub no longer matches the token')
-        suite.round_trip(int(loc[2]), record, prior_recipient=saved_recipient)
-        print('PASS prior identity file and recipient', flush=True)
+        from yubikey_prior import old_hybrid_identity
+        slot = int(loc[2])
+        saved = prior.strip().splitlines()[-1], field(prior, 'Recipient')
+        old_hybrid = old_hybrid_identity(read_cert_der(serial, slot, timeout), serial, slot)
+        if old_hybrid is not None:
+            check(saved == old_hybrid, 'prior hybrid fixture does not match the slot certificate')
+            for flag in ('--list', '--identity'):
+                cli(binary, [flag, '--serial', serial, '--slot', str(slot)], timeout,
+                    'does not contain an age identity or compatible key')
+            print('PASS prior certificate-seed hybrid: recognized fixture rejected without fallback', flush=True)
+        else:
+            record = suite.read(slot)
+            check(saved[0] == record[2], 'prior identity stub no longer matches the token')
+            suite.round_trip(slot, record, prior_recipient=saved[1])
+            print('PASS prior identity file and recipient', flush=True)
     else:
         print('SKIP prior identity: no earlier identity file supplied', flush=True)
 
@@ -242,6 +264,13 @@ def hardware(binary, opts, pin):
         touch = 'cached' if version >= (4, 3, 0) else 'always'
         if touch != 'cached':
             print('SKIP cached touch: unsupported by this firmware', flush=True)
+        record = suite.create(slot, 'sealed-replacement', 'always', 'never', replace=True, identity_type='tagpq')
+        if others:
+            with suite.track(others[0]):
+                suite.create(others[0], 'second-sealed', 'once', 'never', identity_type='tagpq')
+                # Provisioning another slot must not change the key sealing the first slot.
+                suite.round_trip(slot, record)
+        suite.missing_hybrid_data(slot, record)
         record = suite.create(slot, 'force', 'always', touch, replace=True, identity_type='tag')
         suite.external_certificate(slot, record)
         if others:
@@ -272,7 +301,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--binary', type=Path, default=Path('target/debug/age-plugin-yubikey'))
     ap.add_argument('--timeout', type=int, default=90, help='seconds per operation, including physical touch')
-    ap.add_argument('--provision', action='store_true', required=True, help='authorize writes in the disposable slots')
+    ap.add_argument('--provision', action='store_true', required=True, help='authorize provisioning disposable slots, including initializing the shared sealing key')
     ap.add_argument('--serial', required=True, help='decimal serial of the dedicated test token')
     ap.add_argument('--empty-slot', type=parse_empty_slots, metavar='N[,N...]', required=True,
                     help='comma-separated disposable retired slots, numbered 1..20 (e.g. 4,5)')

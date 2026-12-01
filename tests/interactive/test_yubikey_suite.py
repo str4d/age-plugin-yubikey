@@ -55,15 +55,16 @@ class SuiteTests(unittest.TestCase):
         suite = surface.Suite('plugin', '123', 'fakepin', 2, (5, 7, 1))
         with patch('yubikey_surface.preflight'), \
              patch('yubikey_provision.has_certificate_object', return_value=True), \
-             patch.object(suite, 'snapshot', side_effect=AssertionError('old certificate')), \
-             patch('yubikey_surface.cleanup_owned', side_effect=AssertionError('key mismatch')), \
+             patch('yubikey_surface.cleanup_owned') as cleanup, \
              self.assertRaises(RuntimeError) as caught:
             with suite.track(2):
                 suite.owned[2] = ('cli', b'old fingerprint')
                 suite.pending[2] = 'force'
                 raise AssertionError('generation failed after the signing PIN')
         self.assertEqual(str(caught.exception), 'generation failed after the signing PIN\n'
-                         'CLEANUP FAILED (slot 2): key mismatch')
+                         'CLEANUP FAILED (slot 2): slot 2: interrupted generation left data '
+                         'without a committed ownership snapshot')
+        cleanup.assert_not_called()
 
     def run_schedule(self, slots, *, fail_at=None):
         opts = SimpleNamespace(serial='123', timeout=2, empty_slot=slots, prior_identity=None)
@@ -77,8 +78,10 @@ class SuiteTests(unittest.TestCase):
         with patch('yubikey_surface.preflight_device', return_value=(5, 6, 0)), \
              patch('yubikey_surface.preflight'), patch('yubikey_surface.first_free_slot', return_value=slots[0]), \
              patch.object(surface.Suite, 'create', new=create), \
+             patch.object(surface.Suite, 'missing_hybrid_data', side_effect=lambda s, _: events.append(('missing', s))), \
              patch.object(surface.Suite, 'external_certificate', side_effect=lambda s, _: events.append(('external', s))), \
              patch.object(surface.Suite, 'read'), patch.object(surface.Suite, 'check_lists'), \
+             patch.object(surface.Suite, 'round_trip', side_effect=lambda s, _: events.append(('decrypt', s))), \
              patch('yubikey_surface.cleanup_owned', side_effect=lambda _, s, *args: events.append(('clean', s))), \
              patch.dict('sys.modules', {'yubikey_tui': Mock()}), redirect_stdout(StringIO()):
             if fail_at:
@@ -89,9 +92,11 @@ class SuiteTests(unittest.TestCase):
         return events
 
     def test_one_slot_runs_every_creation_case(self):
-        self.assertEqual(self.run_schedule([4]), [('cli', 4), ('force', 4), ('external', 4),
-                                                 ('clean', 4), ('wizard', 4), ('clean', 4)])
+        self.assertEqual(self.run_schedule([4]), [('cli', 4), ('sealed-replacement', 4), ('missing', 4),
+                                                 ('force', 4), ('external', 4), ('clean', 4),
+                                                 ('wizard', 4), ('clean', 4)])
 
     def test_two_slots_cleaned_even_if_wizard_fails(self):
-        self.assertEqual(self.run_schedule([4, 5], fail_at='wizard'), [('cli', 4), ('force', 4),
-                         ('external', 4), ('wizard', 5), ('clean', 5), ('clean', 4)])
+        self.assertEqual(self.run_schedule([4, 5], fail_at='wizard'), [('cli', 4), ('sealed-replacement', 4),
+                         ('second-sealed', 5), ('decrypt', 4), ('clean', 5), ('missing', 4),
+                         ('force', 4), ('external', 4), ('wizard', 5), ('clean', 5), ('clean', 4)])

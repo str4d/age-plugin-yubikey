@@ -3,7 +3,7 @@ import unittest
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from yubikey_provision import first_free_slot, preflight, preflight_device
+from yubikey_provision import first_free_slot, preflight, preflight_device, read_slot_data
 
 
 def result(status=0, stdout=b'', stderr=b''):
@@ -17,10 +17,21 @@ CERT = result(stdout=b'-----BEGIN CERTIFICATE-----\n')
 
 
 class WriteGates(unittest.TestCase):
-    def test_old_firmware_only_considers_certificate_presence(self):
+    def test_slot_data_reader_uses_slot_bound_object_and_distinguishes_absence(self):
+        with patch('yubikey_provision.ykman', return_value=result(stdout=b'secret')) as cmd:
+            self.assertEqual(read_slot_data('123', 1, 5), b'secret')
+            cmd.assert_called_once_with(['-d', '123', 'piv', 'objects', 'export', '5FA182', '-'], 5)
+        with patch('yubikey_provision.ykman', return_value=ABSENT):
+            self.assertIsNone(read_slot_data('123', 1, 5))
+        with patch('yubikey_provision.ykman', return_value=result(1, stderr=b'ERROR: Failed to connect')):
+            with self.assertRaises(AssertionError):
+                read_slot_data('123', 1, 5)
+
+    def test_old_firmware_requires_both_slot_object_and_certificate_absence(self):
         with patch('yubikey_provision.ykman', return_value=ABSENT) as cmd:
             preflight('123', [9], 5, OLD)
-            cmd.assert_called_once_with(['-d', '123', 'piv', 'objects', 'export', '5FC115', '-'], 5)
+            self.assertEqual(cmd.call_args_list[0].args[0], ['-d', '123', 'piv', 'objects', 'export', '5FA18A', '-'])
+            self.assertEqual(cmd.call_args_list[1].args[0], ['-d', '123', 'piv', 'objects', 'export', '5FC115', '-'])
         for response in (result(), result(stdout=b'not DER'), result(1, stderr=b'ERROR: Failed to connect')):
             with self.subTest(response=response), patch('yubikey_provision.ykman', return_value=response):
                 with self.assertRaises(AssertionError):
@@ -28,13 +39,13 @@ class WriteGates(unittest.TestCase):
 
     def test_new_firmware_refuses_orphan_key(self):
         for key in (result(stdout=b'Key slot: 8A'), result(1, stderr=b'Failed to connect')):
-            with patch('yubikey_provision.ykman', side_effect=[ABSENT, key]), self.assertRaises(AssertionError):
+            with patch('yubikey_provision.ykman', side_effect=[ABSENT, ABSENT, key]), self.assertRaises(AssertionError):
                 preflight('123', [9], 5, NEW)
-        with patch('yubikey_provision.ykman', side_effect=[ABSENT, result(1, stderr=b'ERROR: No key stored in slot 8A (RETIRED9).')]):
+        with patch('yubikey_provision.ykman', side_effect=[ABSENT, ABSENT, result(1, stderr=b'ERROR: No key stored in slot 8A (RETIRED9).')]):
             preflight('123', [9], 5, NEW)
 
     def test_implicit_generation_respects_allowlist_and_malformed_prefix(self):
-        with patch('yubikey_provision.ykman', side_effect=[result(stdout=b'object'), CERT, ABSENT, ABSENT]):
+        with patch('yubikey_provision.ykman', side_effect=[result(stdout=b'object'), CERT, ABSENT, ABSENT, ABSENT]):
             self.assertEqual(first_free_slot('123', [2], 5, OLD), 2)
         with patch('yubikey_provision.ykman', return_value=ABSENT):
             self.assertIsNone(first_free_slot('123', [2], 5, OLD))

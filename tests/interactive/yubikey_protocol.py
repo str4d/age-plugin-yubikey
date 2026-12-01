@@ -88,6 +88,29 @@ def run(binary, machine, commands, timeout, **kwargs):
     return asyncio.run(exchange(binary, machine, commands, timeout, **kwargs))
 
 
+def exercise_missing_data(binary, identity, recipient, serial, pin, timeout):
+    """Verify missing hybrid private data is reported as a stanza error.
+
+    Both ways of addressing the key must still produce an encrypted stanza;
+    decryption then fails with the stable plugin.rs diagnostic. PIN-protected
+    identities must receive the PIN even on this failure path.
+    """
+    expected_error = (["error", "stanza", "0", "0"],
+                      b"This YubiKey does not hold the ML-KEM private key for this key slot.")
+    for source in ("add-recipient " + recipient, "add-identity " + identity):
+        key = os.urandom(16)
+        wrapped = run(binary, "recipient-v1", [(source,), ("wrap-file-key", key)], timeout)
+        check(len(wrapped) == 1 and wrapped[0][0][:3] ==
+              ["recipient-stanza", "0", "mlkem768p256tag"],
+              "recipient-v1 did not return an mlkem768p256tag stanza")
+        args, body = wrapped[0]
+        replies = run(binary, "identity-v1",
+                      [("add-identity " + identity,), (" ".join(args), body)], timeout,
+                      serial=serial, pin=pin, require_pin=True)
+        check(replies == [expected_error],
+              "identity-v1 did not report missing hybrid private data")
+
+
 def exercise(binary, identity, recipient, stanza_type, serial, pin, timeout, require_pin=False, legacy=None):
     # The stub should wrap to the preferred recipient. Test the legacy encoding
     # separately so a working preferred stanza can't mask a broken legacy one.
