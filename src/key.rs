@@ -495,6 +495,14 @@ pub(crate) fn identify_recipient(
         })
 }
 
+/// Best-effort classification of a stub without retaining a hardware connection.
+pub(crate) fn identify_stub(stub: &Stub) -> Option<Recipient> {
+    let mut yubikey = open(Some(stub.serial)).ok()?;
+    let cert = Certificate::read(&mut yubikey, SlotId::Retired(stub.slot)).ok()?;
+    let (recipient, _) = identify_recipient(&cert)?;
+    (recipient.static_tag() == stub.tag).then_some(recipient)
+}
+
 /// Returns an iterator of keys that are occupying plugin-compatible slots, along with the
 /// corresponding recipient if the key is compatible with this plugin.
 pub(crate) fn list_slots(

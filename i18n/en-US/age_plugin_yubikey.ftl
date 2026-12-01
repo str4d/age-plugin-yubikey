@@ -169,6 +169,7 @@ builder-touch-yk = 👆 Please touch the {-yubikey}
 plugin-err-invalid-recipient = Invalid recipient
 plugin-err-invalid-identity  = Invalid {-yubikey} stub
 plugin-err-invalid-stanza    = Invalid {-yubikey} stanza
+plugin-err-mixed-recipients  = Cannot combine {-yubikey} stubs with explicit recipients or mix post-quantum and non-post-quantum recipients
 plugin-err-decryption-failed = Failed to decrypt {-yubikey} stanza
 
 plugin-insert-yk            = Please insert {-yubikey} with serial {$yubikey_serial}

@@ -22,6 +22,17 @@ type KemNct = <MlKem768 as KemCore>::CiphertextSize;
 type KemNek = <<MlKem768 as KemCore>::EncapsulationKey as EncodedSizeUser>::EncodedSize;
 type GroupNelem = U65;
 
+pub(crate) fn ensure_canonical<T: Serializable>(
+    encoded: &[u8],
+    value: &T,
+) -> Result<(), HpkeError> {
+    if value.to_bytes().as_slice() == encoded {
+        Ok(())
+    } else {
+        Err(HpkeError::ValidationError)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct PrivateKey {
     seed: [u8; 32],
@@ -85,7 +96,9 @@ impl Deserializable for PublicKey {
             .into_option()
             .ok_or(HpkeError::ValidationError)?;
 
-        Ok(Self { ek_pq, ek_t })
+        let key = Self { ek_pq, ek_t };
+        ensure_canonical(encoded, &key)?;
+        Ok(key)
     }
 }
 
@@ -357,7 +370,7 @@ mod test_vectors;
 #[cfg(test)]
 mod tests {
     use age_core::primitives::{hpke_open, hpke_seal};
-    use hpke::{rand_core, Deserializable, Kem, Serializable};
+    use hpke::{rand_core, Deserializable, HpkeError, Kem, Serializable};
     use rand::{rngs::OsRng, CryptoRng, RngCore};
 
     use super::{test_vectors::TEST_VECTORS, MlKem768P256, PrivateKey, PublicKey};
@@ -376,6 +389,20 @@ mod tests {
         let decrypted = hpke_open::<Kem>(&encapped_key, &sk_recip, info, &ciphertext).unwrap();
 
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn noncanonical_public_key_is_rejected() {
+        let mut encoded = TEST_VECTORS[0].ek.to_vec();
+        // ML-KEM decodes coefficients modulo q, so q added to the first coefficient
+        // produces a distinct encoding of the same public key.
+        encoded[0] = 0x3e;
+        encoded[1] = 0x0d;
+
+        assert_eq!(
+            PublicKey::from_bytes(&encoded),
+            Err(HpkeError::ValidationError)
+        );
     }
 
     #[test]

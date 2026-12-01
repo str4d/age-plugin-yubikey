@@ -93,27 +93,36 @@ class Suite:
         try:
             yield
         finally:
-            entry = self.owned.pop(slot, None)
-            pending = self.pending.pop(slot, None)
-            if pending is not None:
-                from yubikey_provision import has_certificate_object
-                if has_certificate_object(self.serial, slot, self.timeout):
-                    try:
-                        entry = (pending, self.snapshot(slot, pending))
-                    except AssertionError:
-                        # A failed --force may have left the previous test identity intact.
-                        # cleanup_owned must still match its recorded fingerprint and key.
-                        if entry is None:
-                            raise
-                else:
-                    entry = None
-            if entry is not None:
-                name, fingerprint = entry
-                cleanup_owned(self.serial, slot, name, fingerprint, self.pin, self.timeout, self.version)
+            failure = sys.exc_info()[1]
+            try:
+                self.clean_slot(slot)
+            except Exception as cleanup_error:
+                if failure is not None:
+                    raise RuntimeError(f'{failure}\nCLEANUP FAILED (slot {slot}): {cleanup_error}') from None
+                raise
+
+    def clean_slot(self, slot):
+        entry = self.owned.pop(slot, None)
+        pending = self.pending.pop(slot, None)
+        if pending is not None:
+            from yubikey_provision import has_certificate_object
+            if has_certificate_object(self.serial, slot, self.timeout):
+                try:
+                    entry = (pending, self.snapshot(slot, pending))
+                except AssertionError:
+                    # A failed --force may have left the previous test identity intact.
+                    # cleanup_owned must still match its recorded fingerprint and key.
+                    if entry is None:
+                        raise
             else:
-                # Do not guess who owns a certificate-less key after an interrupted write.
-                preflight(self.serial, [slot], self.timeout, self.version)
-            print(f"CLEAN slot {slot}: verified empty for this firmware", flush=True)
+                entry = None
+        if entry is not None:
+            name, fingerprint = entry
+            cleanup_owned(self.serial, slot, name, fingerprint, self.pin, self.timeout, self.version)
+        else:
+            # Do not guess who owns a certificate-less key after an interrupted write.
+            preflight(self.serial, [slot], self.timeout, self.version)
+        print(f"CLEAN slot {slot}: verified empty for this firmware", flush=True)
 
     def create(self, slot, case, policy, touch, *, first_free=False, wizard=False, replace=False, identity_type=None):
         from yubikey_tui import generate_tui

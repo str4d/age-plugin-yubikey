@@ -23,9 +23,11 @@ async def exchange(binary, machine, commands, timeout, serial=None, pin=None, re
     )
 
     async def dialogue():
-        proc.stdin.write(b"".join(stanza(*cmd) for cmd in commands) + stanza("done"))
+        extensions = stanza('extension-labels') if machine == 'recipient-v1' else b''
+        proc.stdin.write(extensions + b"".join(stanza(*cmd) for cmd in commands) + stanza("done"))
         await proc.stdin.drain()
         replies = []
+        labels = None
         pin_sent = False
         while True:
             header = await proc.stdout.readline()
@@ -47,8 +49,15 @@ async def exchange(binary, machine, commands, timeout, serial=None, pin=None, re
                 break
             if args[0] in ("error", "file-key", "recipient-stanza"):
                 replies.append((args, bytes(body)))
+                if args[0] == "recipient-stanza":
+                    expected = "postquantum" if args[2] == "mlkem768p256tag" else None
+                    check(labels == ([expected] if expected else []),
+                          "recipient label does not match stanza family")
                 response = stanza("ok")
-            elif args[0] in ("msg", "labels"):
+            elif args[0] == "labels":
+                labels = args[1:]
+                response = stanza("ok")
+            elif args[0] == "msg":
                 response = stanza("ok")
             elif args[0] == "request-secret":
                 check(pin is not None and not pin_sent and args == ["request-secret"] and
