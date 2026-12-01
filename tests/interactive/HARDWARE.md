@@ -1,0 +1,67 @@
+# End-to-end YubiKey tests
+
+Run the suite from the repository root on Linux or macOS with a dedicated test
+YubiKey, `ykman` 5.9.x, `openssl`, Python 3.9+, and `pexpect`:
+
+```sh
+cargo build --locked
+python3 -m venv .venv && .venv/bin/pip install pexpect  # first run only
+.venv/bin/python tests/interactive/yubikey_surface.py --provision \
+    --serial "$SERIAL" --empty-slot 4
+```
+
+Use your test token's decimal serial and an available retired slot (1–20).
+Connect only that token and close other provisioning tools. The token must have
+a non-default PIV PIN and a PIN-protected TDES management key. The runner asks
+for the PIN once (or reads `YUBIKEY_TEST_PIN`) and handles the CLI, wizard, and
+plugin prompts. **Touch the YubiKey when it blinks.** The runner does not reset
+the token or change credentials. Only use a binary you trust with its PIN.
+
+## What runs
+
+- Generate via the CLI with its default policies (`once`/`always`); check the
+  generated output against `--identity`, `--list`, and `--list-all`, with and
+  without serial filtering, and check occupied-slot refusal.
+- Test implicit slot selection if the plugin's first free slot is one you
+  supplied; otherwise report `SKIP` and generate with an explicit slot.
+- Drive wizard cancellation, export an existing identity, and decline and
+  approve overwriting an identity file in a temporary directory.
+- Check that CLI generation defaults to a hybrid `age1tagpq1…` recipient.
+  Force-replace **only that test identity** with `--type tag`, PIN `always` and
+  touch `cached` (or `always` on firmware without `cached`). Check that its
+  new `age1tag1…` recipient and its identity stub both produce `p256tag` stanzas.
+  Check the `Legacy recipient` comment against the slot certificate: it must
+  appear for a plugin-generated non-hybrid key marked earlier than `0.6.0`, and
+  must be absent otherwise. When present, test that recipient with `piv-p256`.
+- Reissue that test key's certificate with a non-plugin subject and check that
+  only `--list-all` or explicit-slot selection includes it. No pre-existing
+  external certificate is needed.
+- Generate a new hybrid identity through the wizard with `--type tagpq` and
+  `never`/`never`. For each
+  identity, wrap random file keys via both the public recipient and the identity
+  stub, then decrypt them. Also check that unrelated stanzas are ignored.
+
+One slot is sufficient: the runner cleans and reuses it. Supply a second slot
+(e.g. `--empty-slot 4,5`) to exercise two identities coexisting. To check an
+identity from an earlier build, pass `--prior-identity PATH`; it must describe
+a different slot on the selected token and is never written. If its saved
+recipient is `age1yubikey1…` and the slot now lists `age1tag1…`, the suite wraps
+a file key to the saved recipient and decrypts the resulting `piv-p256` stanza
+with the saved identity. The runner prints
+`RUN`, `PASS`, `SKIP`, and `CLEAN` results. `--binary PATH` selects a different
+binary; the default is `target/debug/age-plugin-yubikey`.
+
+## Slot cleanup
+
+On PIV firmware **before 5.7**, an absent certificate means the slot is
+available. Generation may replace a certificate-less private key in a slot
+you authorize. Teardown deletes the test certificate and verifies its absence;
+it does not try to delete the private key. On **5.7 and later**, both key and
+certificate must be absent before the test, and both are removed afterward.
+A present but invalid certificate never counts as an empty slot.
+
+Teardown runs after success and on test exceptions. It checks the test
+certificate's name and fingerprint before deleting anything and does not
+change the CHUID. If the token is removed, the process is killed, or ownership
+cannot be verified, inspect the reported slot before rerunning. Certificates
+left by earlier runs are not adopted or deleted.

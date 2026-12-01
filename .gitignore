@@ -3,3 +3,4 @@
 
 /target
 **/*.rs.bk
+/tests/interactive/__pycache__/
