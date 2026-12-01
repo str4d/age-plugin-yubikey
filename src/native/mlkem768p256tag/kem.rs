@@ -34,7 +34,7 @@ pub(crate) fn ensure_canonical<T: Serializable>(
 }
 
 #[derive(Clone)]
-pub(super) struct PrivateKey {
+pub(in crate::native) struct PrivateKey {
     seed: [u8; 32],
     dk_pq: <MlKem768 as KemCore>::DecapsulationKey,
     dk_t: p256::SecretKey,
@@ -66,9 +66,9 @@ impl Serializable for PrivateKey {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct PublicKey {
-    pub(super) ek_pq: <MlKem768 as KemCore>::EncapsulationKey,
-    pub(super) ek_t: p256::PublicKey,
+pub(in crate::native) struct PublicKey {
+    pub(in crate::native) ek_pq: <MlKem768 as KemCore>::EncapsulationKey,
+    pub(in crate::native) ek_t: p256::PublicKey,
 }
 
 impl Eq for PublicKey {}
@@ -113,7 +113,7 @@ impl Serializable for PublicKey {
 }
 
 #[derive(Clone)]
-pub(super) struct EncappedKey {
+pub(in crate::native) struct EncappedKey {
     ct_pq: Ciphertext<MlKem768>,
     ct_t: p256::EncodedPoint,
 }
@@ -152,7 +152,7 @@ impl Serializable for EncappedKey {
     }
 }
 
-pub(super) struct MlKem768P256;
+pub(in crate::native) struct MlKem768P256;
 
 impl hpke::Kem for MlKem768P256 {
     type PublicKey = PublicKey;
@@ -308,7 +308,7 @@ fn ss(ss_pq: &[u8], ss_t: &[u8], ct_t: &[u8], ek_t: &[u8]) -> sha3::digest::Outp
 }
 
 /// A decap-only version of [`MlKem768P256`] where the private key is stored on a YubiKey.
-pub(super) struct YubiKeyMlKem768P256<'a>(PhantomData<&'a ()>);
+pub(in crate::native) struct YubiKeyMlKem768P256<'a>(PhantomData<&'a ()>);
 
 impl<'a> hpke::Kem for YubiKeyMlKem768P256<'a> {
     type PublicKey = <MlKem768P256 as hpke::Kem>::PublicKey;

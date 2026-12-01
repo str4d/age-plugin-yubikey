@@ -40,7 +40,7 @@ Only use a binary you trust with the test token and its PIN.
   must still work, but unwrapping the resulting hybrid stanza must fail.
 - Force-replace **only that test identity** with `--type tag`, PIN `always` and
   touch `cached` (or `always` on firmware without `cached`). Check that its
-  new `age1tag1…` recipient and its identity stub are both usable by the plugin.
+  new `age1tag1…` recipient and its identity stub both produce the current stanza version.
   Check the `Legacy recipient` comment against the slot certificate: it must
   appear for a plugin-generated non-hybrid key marked earlier than `0.6.0`, and
   must be absent otherwise. When present, test that recipient with `piv-p256`.
@@ -61,13 +61,16 @@ must be copied before changing the binary or token contents, and the suite
 requires its serial and slot to match the slot currently reported for that
 serial. In particular, the wire-format prefix (the serial followed by the slot)
 must remain the same; do not regenerate the prior stub with the new binary.
-The suite exercises v1 stanza types with the current typed identity stub. A
-9-byte identity stub is used with `add-identity` in recipient-v1: it must ignore
-typed stanzas, and it must produce and decrypt a `piv-p256` stanza for a
-compatible non-hybrid pre-0.6 certificate or compatible external certificate.
-For other certificates, wrapping with that stub must return an identity error
-for identity index 0.
-Unrelated stanzas are ignored.
+Exercise both sides of the v2 boundary: an old stub remains exactly 9 bytes
+(serial, slot, and 4-byte tag). A `tag` v2 stub stores the 5-byte serial/slot
+prefix, marker `01`, and a 32-byte digest; its legacy projection uses the first
+four digest bytes as the v1 tag. A `tagpq` v2 stub stores that prefix, marker
+`02`, a 32-byte hybrid-recipient digest, and the 4-byte v1 tag. New stubs produce v2 stanzas and typed identities read the public v1 form.
+A 9-byte identity stub is used with `add-identity` in recipient-v1: it must
+skip tagged v1/v2 stanzas, and it must produce and decrypt a `piv-p256` stanza
+for a compatible non-hybrid pre-0.6 certificate or compatible external
+certificate. For other certificates, wrapping with that stub must return an
+identity error for identity index 0.
 If the slot certificate contains the earlier experimental ML-KEM seed extension,
 the suite instead checks that the fixture matches that key and that explicit
 `--list` and `--identity` reject it without a P-256 fallback. If its saved

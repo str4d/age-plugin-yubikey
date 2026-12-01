@@ -7,7 +7,17 @@ from argparse import ArgumentTypeError
 from unittest.mock import Mock, patch
 
 import yubikey_surface as surface
-from yubikey_protocol import _decode_identity, _encode_identity, old_identity_stub
+from yubikey_protocol import _decode_identity, _encode_identity, check_labels, old_identity_stub
+
+
+class LabelTests(unittest.TestCase):
+    def test_only_hybrid_stanzas_use_postquantum_label(self):
+        for kind in ('piv-p256', 'p256tag', 'p256tagv2', 'mlkem768p256tag', 'mlkem768p256tagv2'):
+            expected = ['postquantum'] if kind.startswith('mlkem768') else []
+            with self.subTest(kind=kind):
+                check_labels(kind, expected)
+                with self.assertRaises(AssertionError):
+                    check_labels(kind, [] if expected else ['postquantum'])
 
 
 class SlotArgumentTests(unittest.TestCase):
@@ -97,7 +107,7 @@ class SuiteTests(unittest.TestCase):
                          'without a committed ownership snapshot')
         cleanup.assert_not_called()
 
-    def test_round_trip_uses_subject_derived_legacy_eligibility(self):
+    def test_round_trip_uses_saved_legacy_stub_for_decryption(self):
         current = _encode_identity('age-plugin-yubikey-', bytes.fromhex(
             '785634120601') + bytes(range(0x10, 0x30)))
         saved = old_identity_stub(current, 'tag')
@@ -108,7 +118,6 @@ class SuiteTests(unittest.TestCase):
             suite = surface.Suite('plugin', '123', 'pin', 2, (5, 6, 0))
             suite.round_trip(4, record)
         self.assertEqual(exercise.call_args.args[2], saved)
-        self.assertTrue(exercise.call_args.kwargs['legacy_eligible'])
 
     def run_schedule(self, slots, *, fail_at=None):
         opts = SimpleNamespace(serial='123', timeout=2, empty_slot=slots, prior_identity=None)

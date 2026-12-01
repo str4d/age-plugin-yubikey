@@ -734,12 +734,16 @@ impl Stub {
         matches!(self.binding, StubBinding::Legacy(_))
     }
 
-    pub(crate) fn is_tagged(&self) -> bool {
-        matches!(self.binding, StubBinding::Tag(_))
-    }
-
     pub(crate) fn is_hybrid(&self) -> bool {
         matches!(self.binding, StubBinding::TagPq { .. })
+    }
+
+    pub(crate) fn v2_digest(&self, hybrid: bool) -> Option<&[u8; 32]> {
+        match (&self.binding, hybrid) {
+            (StubBinding::Tag(digest), false) => Some(digest),
+            (StubBinding::TagPq { hybrid: digest, .. }, true) => Some(digest),
+            _ => None,
+        }
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -890,7 +894,9 @@ impl Stub {
                 } else {
                     checked
                 };
-                self.binding.matches(&recipient).then_some((cert, recipient))
+                self.binding
+                    .matches(&recipient)
+                    .then_some((cert, recipient))
             }) {
             Some(pk) => pk,
             None => {
@@ -1224,7 +1230,9 @@ mod tests {
             &expected,
         )
         .unwrap());
-        assert!(!metadata_matches(ManagementAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap());
+        assert!(
+            !metadata_matches(ManagementAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap()
+        );
         assert!(!metadata_matches(
             ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
             Some(&[4, 5, 6]),

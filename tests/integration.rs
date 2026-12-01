@@ -1,5 +1,8 @@
 use std::env;
 use std::io::Write;
+
+use base64::Engine;
+use bech32::{Bech32, Hrp};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -16,6 +19,51 @@ fn hybrid_recipient() -> String {
         0x68, 0x37, 0xbf, 0x51, 0xf5,
     ]);
     age_core::primitives::bech32_encode(bech32::Hrp::parse_unchecked("age1tagpq"), &raw)
+}
+
+fn identity_stub(bytes: &[u8]) -> String {
+    bech32::encode_upper::<Bech32>(Hrp::parse_unchecked("AGE-PLUGIN-YUBIKEY-"), bytes).unwrap()
+}
+
+#[test]
+fn identity_ignores_old_and_mismatched_long_stubs() {
+    let prefix = [42, 0, 0, 0, 0x82, 0xff, 0xff, 0xff, 0xff];
+    let old_identity = identity_stub(&prefix);
+    let tag_identity = identity_stub(&[&prefix[..5], &[1], &prefix[5..], &[0; 28]].concat());
+    let tagpq_identity = identity_stub(&[&prefix[..5], &[2], &[0; 32], &prefix[5..]].concat());
+    let b64 = base64::prelude::BASE64_STANDARD_NO_PAD;
+    let point = b64.decode("BAoYvFAw3baxRfVmEsGXFQQDTWXQm+AoP36r8PPxWojy6MfRmVhDt8bnCCD7sq28S8RPaMzeILpNFwUHtjFygSo").unwrap();
+    let hybrid_enc = b64.encode([&[0u8; 1088][..], &point].concat());
+
+    let mut conn =
+        age_core::plugin::Connection::open(Path::new(PLUGIN_BIN), "identity-v1").unwrap();
+    conn.unidir_send(|mut phase| {
+        for identity in [&old_identity, &tag_identity, &tagpq_identity] {
+            phase.send("add-identity", &[identity], &[])?;
+        }
+        phase.send(
+            "recipient-stanza",
+            &["0", "p256tagv2", "idJmVA", "BAoYvFAw3baxRfVmEsGXFQQDTWXQm+AoP36r8PPxWojy6MfRmVhDt8bnCCD7sq28S8RPaMzeILpNFwUHtjFygSo"],
+            &base64::prelude::BASE64_STANDARD_NO_PAD.decode("J5WmO5MSY55Y8xcdjcAwNlD1nKb/atUHmJhHLiJlzjE").unwrap(),
+        )?;
+        phase.send(
+            "recipient-stanza",
+            &["1", "mlkem768p256tagv2", "AAAAAA", &hybrid_enc],
+            &[0; 32],
+        )
+    }).unwrap();
+    conn.bidir_receive(
+        &[
+            "error",
+            "file-key",
+            "msg",
+            "confirm",
+            "request-secret",
+            "request-public",
+        ],
+        |stanza, _reply| panic!("unexpected plugin output: {} {:?}", stanza.tag, stanza.args),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -124,7 +172,7 @@ fn labeled_hybrid_recipient_advertises_postquantum() {
     )
     .unwrap();
     assert_eq!(labels, Some(vec!["postquantum".to_owned()]));
-    assert_eq!(stanza.unwrap().args[1], "mlkem768p256tag");
+    assert_eq!(stanza.unwrap().args[1], "mlkem768p256tagv2");
 }
 
 #[test]

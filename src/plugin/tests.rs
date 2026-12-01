@@ -97,7 +97,12 @@ fn legacy_piv_stanza_matches_native_recipient() {
 fn structurally_invalid_stanza_prevents_token_access() {
     let recipient = Recipient::P256Tag(recipient());
     let file_key = FileKey::init_with_mut(|key| key.fill(7));
-    for tag in ["p256tag", "mlkem768p256tag"] {
+    for tag in [
+        "p256tag",
+        "p256tagv2",
+        "mlkem768p256tag",
+        "mlkem768p256tagv2",
+    ] {
         for malformed_first in [false, true] {
             let mut plugin = IdentityPlugin {
                 yubikeys: vec![key::Stub::new(

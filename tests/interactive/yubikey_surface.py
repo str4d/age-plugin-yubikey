@@ -69,6 +69,14 @@ def slot_output(binary, serial, slot, timeout):
     recipient = field(identity, "Recipient")
     stub = identity.strip().splitlines()[-1]
     check(re.fullmatch(r"AGE-PLUGIN-YUBIKEY-1[0-9A-Z]+", stub), "missing identity stub")
+    # V2 stores serial/slot (5 bytes), marker, and a 32-byte digest; hybrid
+    # payloads also carry the four-byte v1 tag used by legacy identities.
+    from yubikey_protocol import _decode_identity
+    stub_hrp, stub_payload = _decode_identity(stub)
+    check(stub_hrp == 'age-plugin-yubikey-' and
+          ((len(stub_payload) == 38 and stub_payload[5] == 1) or
+           (len(stub_payload) == 42 and stub_payload[5] == 2)),
+          "identity stub is not a v2 tag or hybrid payload")
     check(listing.strip().splitlines()[-1] == recipient and recipient in err,
           "identity, non-terminal recipient output, and listing disagree")
     check(field(identity, "Serial") == f"{serial}, Slot: {slot}", "wrong serial or slot")

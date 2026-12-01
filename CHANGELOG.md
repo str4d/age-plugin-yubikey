@@ -37,6 +37,9 @@ to 0.3.0 are beta releases.
   continue to decrypt files encrypted to `age1yubikey1..` recipients, but
   cannot decrypt files encrypted to tagged recipients; run
   `age-plugin-yubikey --identity` again to obtain an identity that can.
+- Encryption to tagged recipients produces `p256tagv2` and `mlkem768p256tagv2`
+  stanzas. Decryption also accepts the earlier `p256tag` and `mlkem768p256tag`
+  stanzas.
 - On Unix, after releasing a YubiKey without resetting it (for example, after
   decryption or a read-only operation), `age-plugin-yubikey` now requests
   identities from the SSH agent at `SSH_AUTH_SOCK`. This lets agents such as

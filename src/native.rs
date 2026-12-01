@@ -10,6 +10,15 @@ use crate::key::Connection;
 pub(crate) mod mlkem768p256tag;
 pub(crate) mod p256tag;
 
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy)]
+enum StanzaVersion {
+    V1,
+    V2,
+}
+
 /// Derives a tag for the tagged age recipient formats.
 fn stanza_tag(ikm: &[u8], salt: &str) -> [u8; 4] {
     let (tag, _) = Hkdf::<Sha256>::extract(Some(salt.as_bytes()), ikm);

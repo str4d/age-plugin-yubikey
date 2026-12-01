@@ -85,9 +85,11 @@ impl RecipientPluginV1 for RecipientPlugin {
             .recipients
             .iter()
             .map(|recipient| matches!(recipient, Recipient::MlKem768P256Tag(_)))
-            .chain(self.yubikeys.iter().filter_map(|stub| {
-                (!stub.is_legacy()).then_some(stub.is_hybrid())
-            }));
+            .chain(
+                self.yubikeys
+                    .iter()
+                    .filter_map(|stub| (!stub.is_legacy()).then_some(stub.is_hybrid())),
+            );
         let Some(first) = families.next() else {
             self.advertised_pq = false;
             return HashSet::new();
@@ -343,9 +345,12 @@ impl SupportedStanza {
 
     pub(crate) fn matches_stub(&self, stub: &key::Stub) -> bool {
         match self {
-            SupportedStanza::PivP256(line) => !stub.is_hybrid() && stub.short_tag() == line.tag,
-            SupportedStanza::P256Tag(line) => stub.is_tagged() && line.matches_stub(stub),
-            SupportedStanza::MlKem768P256Tag(line) => stub.is_hybrid() && line.matches_stub(stub),
+            SupportedStanza::PivP256(line) => {
+                (stub.is_legacy() || stub.v2_digest(false).is_some())
+                    && stub.short_tag() == line.tag
+            }
+            SupportedStanza::P256Tag(line) => line.matches_stub(stub),
+            SupportedStanza::MlKem768P256Tag(line) => line.matches_stub(stub),
         }
     }
 

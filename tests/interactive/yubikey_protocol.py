@@ -78,6 +78,11 @@ def check(ok, message):
         raise AssertionError(message)
 
 
+def check_labels(stanza_type, labels):
+    expected = ['postquantum'] if stanza_type in ('mlkem768p256tag', 'mlkem768p256tagv2') else []
+    check(labels == expected, 'recipient label does not match stanza family')
+
+
 def stanza(header, body=b""):
     encoded = base64.b64encode(body).rstrip(b"=")
     lines = [encoded[i:i + 64] for i in range(0, len(encoded) + 1, 64)]
@@ -118,9 +123,7 @@ async def exchange(binary, machine, commands, timeout, serial=None, pin=None, re
             if args[0] in ("error", "file-key", "recipient-stanza"):
                 replies.append((args, bytes(body)))
                 if args[0] == "recipient-stanza":
-                    expected = "postquantum" if args[2] == "mlkem768p256tag" else None
-                    check(labels == ([expected] if expected else []),
-                          "recipient label does not match stanza family")
+                    check_labels(args[2], labels)
                 response = stanza("ok")
             elif args[0] == "labels":
                 labels = args[1:]
@@ -174,7 +177,7 @@ def exercise_missing_data(binary, identity, recipient, serial, pin, timeout):
                       b"This YubiKey does not hold the ML-KEM private key for this key slot.")
     for source in ("add-recipient " + recipient, "add-identity " + identity):
         key = os.urandom(16)
-        args, body = wrapped_stanza(binary, source, key, 'mlkem768p256tag', timeout)
+        args, body = wrapped_stanza(binary, source, key, 'mlkem768p256tagv2', timeout)
         replies = run(binary, "identity-v1",
                       [("add-identity " + identity,), (" ".join(args), body)], timeout,
                       serial=serial, pin=pin, require_pin=True)
@@ -184,34 +187,33 @@ def exercise_missing_data(binary, identity, recipient, serial, pin, timeout):
 
 def exercise(binary, identity, old_identity, recipient, stanza_type, serial, pin, timeout,
              require_pin=False, legacy=None, legacy_eligible=False):
-    # Typed identities request tagged stanzas. The 9-byte identity must not
-    # match those stanzas; v0 silently ignores the resulting unmatched stanza.
+    # Typed identities write v2 and read the public v1 form. The 9-byte
+    # identity must not match a typed stanza; v0 silently ignores it.
     for source in ("add-recipient " + recipient, "add-identity " + identity):
         key = os.urandom(16)
-        args, body = wrapped_stanza(binary, source, key, stanza_type, timeout)
+        args, body = wrapped_stanza(binary, source, key, stanza_type + 'v2', timeout)
         commands = [("add-identity " + identity,), (" ".join(args), body)]
         check(run(binary, "identity-v1", commands, timeout, serial=serial, pin=pin, require_pin=require_pin)
               == [(["file-key", "0"], key)], "identity-v1 did not recover the original file key")
 
     key = os.urandom(16)
-    args, body = wrapped_stanza(binary, "add-identity " + identity, key, stanza_type, timeout)
-    check(not run(binary, "identity-v1",
-                  [("add-identity " + old_identity,), (" ".join(args), body)], timeout),
-          "legacy identity did not ignore a typed stanza")
+    args, body = wrapped_stanza(binary, "add-identity " + identity, key, stanza_type + 'v2', timeout)
+    check(not run(binary, 'identity-v1', [("add-identity " + old_identity,),
+                                          (' '.join(args), body)], timeout),
+          'legacy identity did not skip a typed stanza')
 
     if legacy_eligible:
         key = os.urandom(16)
         args, body = wrapped_stanza(binary, "add-identity " + old_identity, key, 'piv-p256', timeout)
-        check(run(binary, "identity-v1",
-                  [("add-identity " + old_identity,), (" ".join(args), body)], timeout,
+        check(run(binary, "identity-v1", [("add-identity " + old_identity,),
+                                           (" ".join(args), body)], timeout,
                   serial=serial, pin=pin, require_pin=require_pin) == [(["file-key", "0"], key)],
               "legacy piv-p256 stanza was not decrypted")
     else:
-        replies = run(binary, "recipient-v1",
-                      [("add-identity " + old_identity,), ("wrap-file-key", key)], timeout)
+        replies = run(binary, 'recipient-v1', [("add-identity " + old_identity,),
+                                               ('wrap-file-key', key)], timeout)
         check(len(replies) == 1 and replies[0][0] == ["error", "identity", "0"],
-              "ineligible legacy identity did not return the exact identity error")
-
+              'ineligible legacy identity did not return the exact identity error')
     check(not run(binary, "identity-v1", [("add-identity " + identity,),
                   ("recipient-stanza 0 unrelated", b"ignored")], timeout),
           "an unrelated stanza was not ignored")
