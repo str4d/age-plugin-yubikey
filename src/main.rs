@@ -19,6 +19,7 @@ mod error;
 mod key;
 mod native;
 mod occupancy;
+mod piv_data;
 mod piv_p256;
 mod plugin;
 mod util;
@@ -28,7 +29,7 @@ use recipient::Recipient;
 
 use error::Error;
 
-use crate::{builder::IdentityType, occupancy::certificate_exists};
+use crate::builder::IdentityType;
 
 const PLUGIN_NAME: &str = "yubikey";
 const BINARY_NAME: &str = "age-plugin-yubikey";
@@ -206,6 +207,21 @@ fn generate(flags: PluginFlags) -> Result<(), Error> {
     Ok(())
 }
 
+/// Warns on standard error if the identity being printed can encrypt but not decrypt.
+fn warn_if_hybrid_seed_is_missing(
+    yubikey: &mut yubikey::YubiKey,
+    slot: RetiredSlotId,
+    cert: &yubikey::Certificate,
+    recipient: &Recipient,
+) {
+    if key::hybrid_seed_is_missing(yubikey, slot, cert, recipient) {
+        eprintln!(
+            "{}",
+            fl!("warn-hybrid-seed-missing", slot = util::slot_to_ui(&slot),)
+        );
+    }
+}
+
 fn print_single(
     serial: Option<Serial>,
     slot: RetiredSlotId,
@@ -213,12 +229,18 @@ fn print_single(
 ) -> Result<(), Error> {
     let mut yubikey = key::open(serial)?;
 
-    let (key, slot, recipient) = key::list_compatible(&mut yubikey)?
-        .find(|(_, s, _)| s == &slot)
-        .ok_or(Error::SlotHasNoIdentity(slot))?;
+    let entry = key::list_slots(&mut yubikey)?.find(|(_, s, _)| s == &slot);
+    let (key, recipient) = match entry {
+        Some((key, _, Some(recipient))) => (key, recipient),
+        None if piv_data::SlotData::exists(&mut yubikey, yubikey::piv::SlotId::Retired(slot))? => {
+            return Err(Error::SlotHasNoCertificate(slot));
+        }
+        _ => return Err(Error::SlotHasNoIdentity(slot)),
+    };
 
     let stub = key::Stub::new(yubikey.serial(), slot, &recipient);
     let metadata = util::Metadata::extract(&mut yubikey, slot, key.certificate(), true).unwrap();
+    warn_if_hybrid_seed_is_missing(&mut yubikey, slot, key.certificate(), &recipient);
 
     printer(stub, recipient, metadata);
 
@@ -251,6 +273,7 @@ fn print_multiple(
                 Some(res) => res,
                 None => continue,
             };
+            warn_if_hybrid_seed_is_missing(&mut yubikey, slot, key.certificate(), &recipient);
 
             printer(stub, recipient, metadata);
             printed += 1;
@@ -413,37 +436,45 @@ fn main() -> Result<(), Error> {
         };
 
         let keys = key::list_slots(&mut yubikey)?.collect::<Vec<_>>();
-        let certificate_slots = USABLE_SLOTS
-            .iter()
-            .map(|&slot| certificate_exists(&mut yubikey, slot))
-            .collect::<Result<Vec<_>, _>>()?;
 
         // Identify slots that we can't allow the user to select.
-        let slot_details: Vec<_> =
-            USABLE_SLOTS
-                .iter()
-                .enumerate()
-                .map(|(index, &slot)| {
-                    if !certificate_slots[index] {
-                        return None;
-                    }
-                    Some(keys.iter().find(|(_, s, _)| s == &slot).and_then(
-                        |(key, _, recipient)| {
-                            recipient.as_ref().map(|_| {
-                                // Cache details only for certificates we can parse.
-                                let cert = &key.certificate().cert;
-                                let (name, _) = util::extract_name_and_version(cert, true).unwrap();
-                                let created = chrono::DateTime::<chrono::Utc>::from(
-                                    cert.tbs_certificate.validity.not_before.to_system_time(),
-                                )
-                                .to_rfc2822();
+        let slot_details: Vec<_> = USABLE_SLOTS
+            .iter()
+            .map(|&slot| {
+                keys.iter()
+                    .find(|(_, s, _)| s == &slot)
+                    .map(|(key, _, recipient)| {
+                        recipient.as_ref().map(|_| {
+                            // Cache the details we need to display to the user.
+                            let cert = &key.certificate().cert;
+                            let (name, _) = util::extract_name_and_version(cert, true).unwrap();
+                            let created = chrono::DateTime::<chrono::Utc>::from(
+                                cert.tbs_certificate.validity.not_before.to_system_time(),
+                            )
+                            .to_rfc2822();
 
-                                format!("{name}, created: {created}")
-                            })
-                        },
-                    ))
-                })
-                .collect();
+                            format!("{name}, created: {created}")
+                        })
+                    })
+            })
+            .collect();
+
+        let slot_details: Vec<_> = slot_details
+            .into_iter()
+            .enumerate()
+            .map(|(i, detail)| {
+                if detail.is_none()
+                    && !matches!(
+                        piv_data::SlotOccupancy::read(&mut yubikey, USABLE_SLOTS[i]),
+                        Ok(piv_data::SlotOccupancy::Empty)
+                    )
+                {
+                    Some(None)
+                } else {
+                    detail
+                }
+            })
+            .collect();
 
         let slots: Vec<_> = slot_details
             .iter()

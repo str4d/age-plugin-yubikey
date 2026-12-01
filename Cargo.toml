@@ -22,6 +22,7 @@ assets = [
 ]
 
 [dependencies]
+aes-gcm = "0.10"
 age-core = "0.11"
 age-plugin = "0.6"
 base64 = "0.22"

@@ -86,6 +86,7 @@ dependencies = [
 name = "age-plugin-yubikey"
 version = "0.5.1"
 dependencies = [
+ "aes-gcm",
  "age-core",
  "age-plugin",
  "base64 0.22.1",

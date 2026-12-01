@@ -333,21 +333,25 @@ impl<'a> hpke::Kem for YubiKeyMlKem768P256<'a> {
     ) -> Result<SharedSecret<Self>, HpkeError> {
         let mut sk_recip = sk_recip.conn.write().unwrap();
 
-        let (ek_t, dk_pq) = match (sk_recip.recipient(), sk_recip.ml_kem_768_dk()) {
-            (crate::recipient::Recipient::MlKem768P256Tag(recipient), Some(dk_pq)) => {
-                (recipient.0.ek_t.to_encoded_point(false), dk_pq)
+        let ek_t = match sk_recip.recipient() {
+            crate::recipient::Recipient::MlKem768P256Tag(recipient) => {
+                recipient.0.ek_t.to_encoded_point(false)
             }
-            _ => panic!("should have been filtered out earlier"),
+            _ => return Err(HpkeError::DecapError),
         };
 
         // TODO: Implement this if it is upstreamed.
         assert!(pk_sender_id.is_none());
 
-        let ss_pq = dk_pq
-            .decapsulate(&encapped_key.ct_pq)
-            .map_err(|()| HpkeError::DecapError)?;
+        // PIN-always authorization must be used by the private-key operation
+        // before reading the PIN-protected sealing key from the Iris object.
         let ss_t = sk_recip
             .p256_ecdh(encapped_key.ct_t.as_bytes())
+            .map_err(|()| HpkeError::DecapError)?;
+        let ss_pq = sk_recip
+            .ml_kem_768_dk()
+            .map_err(|_| HpkeError::DecapError)?
+            .decapsulate(&encapped_key.ct_pq)
             .map_err(|()| HpkeError::DecapError)?;
 
         let ss = ss(&ss_pq, &ss_t, encapped_key.ct_t.as_bytes(), ek_t.as_bytes());

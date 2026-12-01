@@ -149,6 +149,49 @@ likely be implemented as a separate age plugin that interacts with
 [`yubikey-agent`](https://github.com/FiloSottile/yubikey-agent), enabling
 YubiKeys to be used simultaneously with age and SSH.
 
+### Hybrid key storage
+
+Hybrid identities keep the P-256 private key on the YubiKey and store the ML-KEM
+private seed in a slot-associated [PIV application data object][piv-data], following
+[C2SP PIV hybrid keys][piv-hybrid]. The slot certificate contains only the public
+keys. Listing recipients and encrypting do not require reading the private seed.
+`--list` and `--identity` print a warning for a hybrid identity whose private
+seed is missing from the YubiKey, because files encrypted to its recipient
+could not be decrypted.
+
+For PIN policies `once` and `always`, the seed is encrypted with AES-256-GCM using
+a sealing key stored in the PIN-protected Cardholder Iris Images object. For PIN
+policy `never`, the seed is stored in plaintext. The plugin uses the policy
+reported by the YubiKey when available. On older firmware it uses the policy
+recorded in a plugin-generated certificate, or requests a YubiKey attestation
+for externally provisioned keys. If the PIN policy is unknown, the plugin
+requires a PIN and rejects a plaintext seed. The data is bound to the slot's
+P-256 public key, and decryption checks that the seed derives the ML-KEM public
+key advertised in the certificate.
+
+When initializing the sealing key on a YubiKey for the first time, use only one
+provisioning tool at a time. The plugin verifies the Iris object after writing
+it, but concurrent writers can still overwrite the key and make identities
+sealed with the overwritten key unusable.
+
+If generating a hybrid identity is interrupted after the private seed has been
+stored but before the certificate is written, the slot is left containing data
+but no certificate. `age-plugin-yubikey` reports such a slot as unusable and
+does not select it automatically. Generate a new identity in that slot with
+`--force` to overwrite it.
+
+The ML-KEM private key is extractable, even when sealed: PIN protection limits
+access, but touch does not protect the stored seed. Keep this in mind when
+assessing protection against an attacker with a quantum computer.
+
+The earlier experimental format that stored a private seed in the certificate
+is not supported. Affected identities must be migrated separately before use
+with this version; there is no automatic migration or compatibility fallback.
+Do not overwrite a key slot containing an identity you still need.
+
+[piv-data]: https://github.com/C2SP/C2SP/blob/refs/pull/402/head/piv-data.md
+[piv-hybrid]: https://github.com/C2SP/C2SP/blob/refs/pull/402/head/piv-hybrid.md
+
 ### Manual setup and technical details
 
 `age-plugin-yubikey` only officially supports the following YubiKey variants,

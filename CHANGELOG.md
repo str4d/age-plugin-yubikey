@@ -17,6 +17,10 @@ to 0.3.0 are beta releases.
   `PATH` as `age-plugin-tagpq` or `age-plugin-tag` (as needed), or upgrading to
   a client version that builds in support for the new native recipient type.
 - `-t/--type` flag, to generate a specific identity type.
+- Hybrid identities store their ML-KEM private seed in a slot-associated PIV
+  application data object, following the C2SP `piv-data` and `piv-hybrid`
+  specifications. The seed is sealed with a PIN-protected key unless the PIN
+  policy is `never`, and the slot certificate only contains public keys.
 
 ### Changed
 - MSRV is now 1.74.0.

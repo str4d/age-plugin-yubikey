@@ -124,6 +124,10 @@ open-yk-with-serial    = ⏳ Please insert the {-yubikey} with serial {$yubikey_
 open-yk-without-serial = ⏳ Please insert the {-yubikey}.
 warn-yk-not-connected  = Ignoring {$yubikey_name}: not connected
 warn-yk-missing-applet = Ignoring {$yubikey_name}: Missing {$applet_name} applet
+warn-hybrid-seed-missing =
+    Warning: Slot {$slot} holds a hybrid identity, but its ML-KEM private key is
+    missing from this {-yubikey} or cannot be used. Files encrypted to this
+    recipient cannot be decrypted.
 
 print-recipient = Recipient: {$recipient}
 
@@ -209,6 +213,7 @@ err-invalid-flag-command = Flag '{$flag}' cannot be used with '{$command}'.
 err-invalid-flag-tui     = Flag '{$flag}' cannot be used with the interactive interface.
 err-invalid-identity-type= Invalid identity type '{$kind}' (expected [{$expected}]).
 err-invalid-pin-policy   = Invalid PIN policy '{$policy}' (expected [{$expected}]).
+err-invalid-piv-data     = The data object for this key slot is malformed.
 err-invalid-slot         = Invalid slot '{$slot}' (expected number between 1 and 20).
 err-invalid-touch-policy = Invalid touch policy '{$policy}' (expected [{$expected}]).
 err-io-user              = Failed to get input from user: {$err}
@@ -218,9 +223,34 @@ err-multiple-yubikeys    = Multiple {-yubikeys} are plugged in. Use {-flag-seria
 err-no-empty-slots       = {-yubikey} with serial {$serial} has no empty slots.
 err-no-matching-serial   = Could not find {-yubikey} with serial {$serial}.
 err-slot-has-no-identity = Slot {$slot} does not contain an {-age} identity or compatible key.
+err-slot-has-no-certificate =
+    Slot {$slot} contains {-age} data but no certificate, so it cannot be used.
+    Generate a new identity in this slot with {-flag-force} to overwrite it.
 err-slot-is-not-empty    = Slot {$slot} is not empty. Use {-flag-force} to overwrite the slot.
 err-timed-out            = Timed out while waiting for a {-yubikey} to be inserted.
 err-use-list-for-single  = Use {-cmd-list} to print the recipient for a single slot.
+
+err-foreign-piv-data =
+    The data object for this key slot holds data that was not written for hybrid
+    keys. It will not be overwritten.
+err-hybrid-key-invalid =
+    The ML-KEM private key stored for this key slot could not be unsealed, is
+    malformed, or does not match the public key in the slot's certificate.
+err-hybrid-key-missing =
+    This {-yubikey} does not hold the ML-KEM private key for this key slot.
+err-hybrid-key-policy-mismatch =
+    The ML-KEM private key for this key slot must be sealed if and only if the
+    slot's PIN policy requires a PIN, but the two do not agree.
+err-sealing-key-unavailable =
+    The sealing key could not be read from or stored in the Cardholder Iris
+    Images object of this {-yubikey}. The object is missing or holds other data.
+err-unsupported-piv-data-entry =
+    The ML-KEM private key for this key slot is stored in a format that this
+    version of {-age-plugin-yubikey} does not support.
+
+err-piv-data-write-mismatch =
+    The PIV data object read back from the {-yubikey} did not match what was
+    written. Provisioning stopped.
 
 err-yk-no-service-macos = The Crypto Token Kit service is not running.
 rec-yk-no-service-macos =
