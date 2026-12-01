@@ -16,19 +16,22 @@ use yubikey::{piv::RetiredSlotId, reader::Context, PinPolicy, Serial, TouchPolic
 
 mod builder;
 mod error;
-mod format;
 mod key;
-mod p256;
+mod native;
+mod piv_p256;
 mod plugin;
 mod util;
 
+mod recipient;
+use recipient::Recipient;
+
 use error::Error;
+
+use crate::builder::IdentityType;
 
 const PLUGIN_NAME: &str = "yubikey";
 const BINARY_NAME: &str = "age-plugin-yubikey";
-const RECIPIENT_PREFIX: &str = "age1yubikey";
-const IDENTITY_PREFIX: &str = "age-plugin-yubikey-";
-const STANZA_TAG: &str = "piv-p256";
+const IDENTITY_PREFIX: bech32::Hrp = bech32::Hrp::parse_unchecked("AGE-PLUGIN-YUBIKEY-");
 
 const USABLE_SLOTS: [RetiredSlotId; 20] = [
     RetiredSlotId::R1,
@@ -132,11 +135,20 @@ struct PluginOptions {
         no_short
     )]
     touch_policy: Option<String>,
+
+    #[options(
+        help = "Type of identity to generate. One of [tag, tagpq]. Defaults to 'tagpq'.",
+        short = "t",
+        long = "type",
+        meta = "TYPE"
+    )]
+    r#type: Option<String>,
 }
 
 struct PluginFlags {
     serial: Option<Serial>,
     slot: Option<RetiredSlotId>,
+    kind: Option<IdentityType>,
     name: Option<String>,
     pin_policy: Option<PinPolicy>,
     touch_policy: Option<TouchPolicy>,
@@ -149,6 +161,7 @@ impl TryFrom<PluginOptions> for PluginFlags {
     fn try_from(opts: PluginOptions) -> Result<Self, Self::Error> {
         let serial = opts.serial.map(|s| s.into());
         let slot = opts.slot.map(util::ui_to_slot).transpose()?;
+        let kind = opts.r#type.map(|s| s.parse()).transpose()?;
         let pin_policy = opts
             .pin_policy
             .map(util::pin_policy_from_string)
@@ -161,6 +174,7 @@ impl TryFrom<PluginOptions> for PluginFlags {
         Ok(PluginFlags {
             serial,
             slot,
+            kind,
             name: opts.name,
             pin_policy,
             touch_policy,
@@ -172,7 +186,7 @@ impl TryFrom<PluginOptions> for PluginFlags {
 fn generate(flags: PluginFlags) -> Result<(), Error> {
     let mut yubikey = key::open(flags.serial)?;
 
-    let (stub, recipient, metadata) = builder::IdentityBuilder::new(flags.slot)
+    let (stub, recipient, metadata) = builder::IdentityBuilder::new(flags.kind, flags.slot)
         .with_name(flags.name)
         .with_pin_policy(flags.pin_policy)
         .with_touch_policy(flags.touch_policy)
@@ -194,7 +208,7 @@ fn generate(flags: PluginFlags) -> Result<(), Error> {
 fn print_single(
     serial: Option<Serial>,
     slot: RetiredSlotId,
-    printer: impl Fn(key::Stub, p256::Recipient, util::Metadata),
+    printer: impl Fn(key::Stub, Recipient, util::Metadata),
 ) -> Result<(), Error> {
     let mut yubikey = key::open(serial)?;
 
@@ -216,7 +230,7 @@ fn print_multiple(
     kind: &str,
     serial: Option<Serial>,
     all: bool,
-    printer: impl Fn(key::Stub, p256::Recipient, util::Metadata),
+    printer: impl Fn(key::Stub, Recipient, util::Metadata),
 ) -> Result<(), Error> {
     let mut readers = Context::open()?;
 
@@ -256,7 +270,7 @@ fn print_details(
     kind: &str,
     flags: PluginFlags,
     all: bool,
-    printer: impl Fn(key::Stub, p256::Recipient, util::Metadata),
+    printer: impl Fn(key::Stub, Recipient, util::Metadata),
 ) -> Result<(), Error> {
     if let Some(slot) = flags.slot {
         print_single(flags.serial, slot, printer)
@@ -297,6 +311,12 @@ fn list(flags: PluginFlags, all: bool) -> Result<(), Error> {
         all,
         |_, recipient, metadata| {
             println!("{metadata}");
+            if let Some(legacy_recipient) = recipient.legacy_recipient(&metadata) {
+                println!(
+                    "{}",
+                    fl!("yubikey-legacy-recipient", recipient = legacy_recipient)
+                );
+            }
             println!("{recipient}");
         },
     )
@@ -327,11 +347,7 @@ fn main() -> Result<(), Error> {
     }
 
     if let Some(state_machine) = opts.age_plugin {
-        run_state_machine(
-            &state_machine,
-            Some(plugin::RecipientPlugin::default),
-            Some(plugin::IdentityPlugin::default),
-        )?;
+        run_state_machine(&state_machine, plugin::Handler)?;
         Ok(())
     } else if opts.version {
         println!("age-plugin-yubikey {}", env!("CARGO_PKG_VERSION"));
@@ -388,7 +404,10 @@ fn main() -> Result<(), Error> {
             .report(true)
             .interact_opt()?
         {
-            Some(yk) => readers_list[yk].open()?,
+            // The discovery connections have been released, so an agent may have
+            // reclaimed the device. Interrupt it again if needed, then keep this
+            // connection for all remaining YubiKey operations in the setup flow.
+            Some(yk) => key::open_connection(&readers_list[yk])?,
             None => return Ok(()),
         };
 
@@ -403,15 +422,12 @@ fn main() -> Result<(), Error> {
                     .map(|(key, _, recipient)| {
                         recipient.as_ref().map(|_| {
                             // Cache the details we need to display to the user.
-                            let (_, cert) =
-                                x509_parser::parse_x509_certificate(key.certificate().as_ref())
-                                    .unwrap();
-                            let (name, _) = util::extract_name(&cert, true).unwrap();
-                            let created = cert
-                                .validity()
-                                .not_before
-                                .to_rfc2822()
-                                .unwrap_or_else(|e| format!("Invalid date: {e}"));
+                            let cert = &key.certificate().cert;
+                            let (name, _) = util::extract_name_and_version(cert, true).unwrap();
+                            let created = chrono::DateTime::<chrono::Utc>::from(
+                                cert.tbs_certificate.validity.not_before.to_system_time(),
+                            )
+                            .to_rfc2822();
 
                             format!("{name}, created: {created}")
                         })
@@ -477,6 +493,26 @@ fn main() -> Result<(), Error> {
                     return Ok(());
                 }
             } else {
+                let types = [IdentityType::Tag, IdentityType::TagPq];
+
+                let identity_type = match Select::new()
+                    .with_prompt(fl!("cli-setup-select-identity-type"))
+                    .items(&types)
+                    .default(
+                        types
+                            .iter()
+                            .position(|p| {
+                                p == &flags.kind.unwrap_or(builder::DEFAULT_IDENTITY_TYPE)
+                            })
+                            .unwrap(),
+                    )
+                    .report(true)
+                    .interact_opt()?
+                {
+                    Some(i) => types[i],
+                    None => return Ok(()),
+                };
+
                 let name = Input::<String>::new()
                     .with_prompt(format!(
                         "{} [{}]",
@@ -569,7 +605,7 @@ fn main() -> Result<(), Error> {
                 {
                     eprintln!();
                     (
-                        builder::IdentityBuilder::new(Some(slot))
+                        builder::IdentityBuilder::new(Some(identity_type), Some(slot))
                             .with_name(match name {
                                 s if s.is_empty() => flags.name,
                                 s => Some(s),
@@ -616,6 +652,15 @@ fn main() -> Result<(), Error> {
             Err(e) => return Err(e.into()),
         };
 
+        let identity = if let Some(legacy_recipient) = recipient.legacy_recipient(&metadata) {
+            format!(
+                "{}\n{stub}",
+                fl!("yubikey-legacy-recipient", recipient = legacy_recipient),
+            )
+        } else {
+            stub.to_string()
+        };
+
         writeln!(
             file,
             "{}",
@@ -623,7 +668,7 @@ fn main() -> Result<(), Error> {
                 "yubikey-identity",
                 yubikey_metadata = metadata.to_string(),
                 recipient = recipient.to_string(),
-                identity = stub.to_string(),
+                identity = identity,
             )
         )?;
         file.sync_data()?;

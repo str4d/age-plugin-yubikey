@@ -43,6 +43,8 @@ yubikey-metadata =
     #      Created: {$created}
     #   PIN policy: {$pin_policy}
     # Touch policy: {$touch_policy}
+yubikey-legacy-recipient =
+    # Legacy recipient: {$recipient}
 yubikey-identity =
     {$yubikey_metadata}
     #    Recipient: {$recipient}
@@ -72,6 +74,7 @@ cli-setup-slot-usable         = Slot {$slot_index} ({$slot_name})
 cli-setup-slot-unusable       = Slot {$slot_index} (Unusable)
 cli-setup-slot-empty          = Slot {$slot_index} (Empty)
 cli-setup-select-slot         = 🕳️  Select a slot for your {-age} identity
+cli-setup-select-identity-type= 🏷️  Select the identity type
 cli-setup-name-identity       = 📛 Name this identity
 cli-setup-select-pin-policy   = 🔤 Select a PIN policy
 cli-setup-select-touch-policy = 👆 Select a touch policy
@@ -187,6 +190,8 @@ plugin-err-pin-required     = A PIN is required for {-yubikey} with serial {$yub
 
 ## Errors
 
+err-build = Failed to build identity: {$err}
+
 err-mgmt-key-auth = Failed to authenticate with the PIN-protected management key.
 rec-mgmt-key-auth =
     Check whether your management key is using the TDES algorithm.
@@ -201,6 +206,7 @@ rec-change-mgmt-key =
 
 err-invalid-flag-command = Flag '{$flag}' cannot be used with '{$command}'.
 err-invalid-flag-tui     = Flag '{$flag}' cannot be used with the interactive interface.
+err-invalid-identity-type= Invalid identity type '{$kind}' (expected [{$expected}]).
 err-invalid-pin-policy   = Invalid PIN policy '{$policy}' (expected [{$expected}]).
 err-invalid-slot         = Invalid slot '{$slot}' (expected number between 1 and 20).
 err-invalid-touch-policy = Invalid touch policy '{$policy}' (expected [{$expected}]).

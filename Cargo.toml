@@ -9,7 +9,7 @@ keywords = ["age", "cli", "encryption", "yubikey"]
 categories = ["command-line-utilities", "cryptography"]
 license = "MIT OR Apache-2.0"
 edition = "2021"
-rust-version = "1.67" # MSRV
+rust-version = "1.74" # MSRV
 
 [package.metadata.deb]
 extended-description = """\
@@ -22,28 +22,33 @@ assets = [
 ]
 
 [dependencies]
-age-core = "0.10"
-age-plugin = "0.5"
-base64 = "0.21"
-bech32 = "0.9"
+age-core = "0.11"
+age-plugin = "0.6"
+base64 = "0.22"
+bech32 = "0.11"
+chrono = "0.4"
 console = { version = "0.15", default-features = false }
 dialoguer = { version = "0.11", default-features = false, features = ["password"] }
 env_logger = "0.10"
 gumdrop = "0.8"
 hex = "0.4"
+hkdf = "0.12"
+hpke = { version = "0.12", default-features = false, features = ["alloc", "p256"] }
 log = "0.4"
-p256 = { version = "0.13", features = ["ecdh"] }
+ml-kem = { version = "0.2", features = ["deterministic"] }
+p256 = { version = "0.13", features = ["ecdh", "pkcs8"] }
 pcsc = "2.4"
 rand = "0.8"
 sha2 = "0.10"
+sha3 = "0.10"
+typenum = "1"
 which = "5"
-x509 = "0.2"
-x509-parser = "0.14"
-yubikey = { version = "=0.8.0-pre.0", features = ["untested"] }
+x509-cert = "0.2"
+yubikey = { version = "0.8", features = ["untested"] }
 
 # Translations
-i18n-embed = { version = "0.14", features = ["desktop-requester", "fluent-system"] }
-i18n-embed-fl = "0.8"
+i18n-embed = { version = "0.15", features = ["desktop-requester", "fluent-system"] }
+i18n-embed-fl = "0.9"
 lazy_static = "1"
 rust-embed = "8"
 
@@ -56,3 +61,7 @@ man = "0.3"
 tempfile = "3"
 test-with = "0.11"
 which = "5"
+
+[patch.crates-io]
+age-core = { git = "https://github.com/str4d/rage.git", rev = "e08c450aa5d7b1cc5706094080c0042ddd60aaf7" }
+age-plugin = { git = "https://github.com/str4d/rage.git", rev = "e08c450aa5d7b1cc5706094080c0042ddd60aaf7" }

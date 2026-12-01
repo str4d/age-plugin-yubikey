@@ -1,21 +1,20 @@
 //! Structs for handling YubiKeys.
 
-use age_core::{
-    format::{FileKey, FILE_KEY_BYTES},
-    primitives::{aead_decrypt, hkdf},
-    secrecy::{ExposeSecret, SecretString},
-};
+use age_core::primitives::bech32_encode;
+use age_core::secrecy::{ExposeSecret, SecretString};
 use age_plugin::{identity, Callbacks};
-use bech32::{ToBase32, Variant};
 use dialoguer::Password;
 use log::{debug, error, warn};
 use std::convert::Infallible;
+use std::env;
 use std::fmt;
-use std::io;
+use std::io::{self, Read, Write};
 use std::iter;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
-use x509_parser::der_parser::oid::Oid;
+use x509_cert::der::oid::ObjectIdentifier;
 use yubikey::{
     certificate::Certificate,
     piv::{decrypt_data, AlgorithmId, RetiredSlotId, SlotId},
@@ -26,17 +25,20 @@ use yubikey::{
 use crate::{
     error::Error,
     fl,
-    format::{RecipientLine, STANZA_KEY_LABEL},
-    p256::{Recipient, TAG_BYTES},
+    native::{mlkem768p256tag, p256tag},
+    recipient::TAG_BYTES,
     util::{otp_serial_prefix, Metadata, POLICY_EXTENSION_OID},
-    IDENTITY_PREFIX,
+    Recipient, IDENTITY_PREFIX,
 };
 
 const ONE_SECOND: Duration = Duration::from_secs(1);
 const FIFTEEN_SECONDS: Duration = Duration::from_secs(15);
 
 /// The set of OIDs that we understand and use when parsing YubiKey slot certificates.
-const KNOWN_OIDS: &[&[u64]] = &[POLICY_EXTENSION_OID];
+const KNOWN_OIDS: &[ObjectIdentifier] = &[
+    POLICY_EXTENSION_OID,
+    mlkem768p256tag::ML_KEM_768_SEED_EXTENSION_OID,
+];
 
 pub(crate) fn is_connected(reader: Reader) -> bool {
     filter_connected(&reader)
@@ -148,10 +150,17 @@ fn hunt_agents() -> bool {
 fn open_sesame(
     op: impl Fn() -> Result<YubiKey, yubikey::Error>,
 ) -> Result<YubiKey, yubikey::Error> {
+    open_with_agent_retry(op, hunt_agents)
+}
+
+fn open_with_agent_retry<T>(
+    op: impl Fn() -> Result<T, yubikey::Error>,
+    interrupt_agents: impl FnOnce() -> bool,
+) -> Result<T, yubikey::Error> {
     op().or_else(|e| match e {
         yubikey::Error::PcscError {
             inner: Some(pcsc::Error::SharingViolation),
-        } if hunt_agents() => op(),
+        } if interrupt_agents() => op(),
         _ => Err(e),
     })
 }
@@ -261,6 +270,67 @@ pub(crate) fn open(serial: Option<Serial>) -> Result<YubiKey, Error> {
     Ok(yubikey)
 }
 
+/// Sends a request to the SSH agent to trigger reconnection to the YubiKey.
+///
+/// This function sends an `SSH_AGENTC_REQUEST_IDENTITIES` (opcode 11) message to the
+/// SSH agent socket specified by the `SSH_AUTH_SOCK` environment variable. This triggers
+/// agents like `yubikey-agent` to reconnect to the YubiKey on-demand, preserving PIN
+/// cache state.
+///
+/// All errors are silently ignored to avoid affecting the main encryption/decryption
+/// workflow.
+#[cfg(unix)]
+fn poke_ssh_agent() {
+    // Get SSH_AUTH_SOCK; silently return if not set
+    let socket_path = match env::var("SSH_AUTH_SOCK") {
+        Ok(path) if !path.is_empty() => path,
+        _ => return,
+    };
+
+    // Connect to the SSH agent socket
+    let mut stream = match UnixStream::connect(&socket_path) {
+        Ok(s) => s,
+        Err(e) => {
+            debug!("Failed to connect to SSH agent socket: {}", e);
+            return;
+        }
+    };
+
+    // Set a short timeout to avoid blocking
+    let timeout = Some(Duration::from_secs(1));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    // SSH_AGENTC_REQUEST_IDENTITIES message:
+    // - 4 bytes: message length (big-endian) = 1
+    // - 1 byte: message type = 11 (SSH_AGENTC_REQUEST_IDENTITIES)
+    const SSH_AGENTC_REQUEST_IDENTITIES: [u8; 5] = [0, 0, 0, 1, 11];
+
+    if let Err(e) = stream.write_all(&SSH_AGENTC_REQUEST_IDENTITIES) {
+        debug!("Failed to send request to SSH agent: {}", e);
+        return;
+    }
+
+    // Read and discard the response (we don't need the identities list)
+    // Response format: 4-byte length + message body
+    let mut length_buf = [0u8; 4];
+    if stream.read_exact(&mut length_buf).is_ok() {
+        let length = u32::from_be_bytes(length_buf) as usize;
+        // Limit read to prevent memory issues with malformed responses
+        if length <= 64 * 1024 {
+            let mut response = vec![0u8; length];
+            let _ = stream.read_exact(&mut response);
+        }
+    }
+
+    debug!("Sent reconnection trigger to SSH agent at {}", socket_path);
+}
+
+#[cfg(not(unix))]
+fn poke_ssh_agent() {
+    // SSH agent socket communication is Unix-specific
+}
+
 /// Disconnect from the YubiKey without resetting it.
 ///
 /// This can be used to preserve the YubiKey's PIN and touch caches. There are two cases
@@ -274,8 +344,13 @@ pub(crate) fn open(serial: Option<Serial>) -> Result<YubiKey, Error> {
 ///   YubiKey's state were to potentially cache the PIN and/or touch (depending on the
 ///   policies of the slot). We want to allow these to persist beyond our execution, for
 ///   usability.
+///
+/// After releasing the YubiKey, this function also sends a request to the SSH agent
+/// (if available) to trigger reconnection, allowing agents like `yubikey-agent` to
+/// reclaim the device and preserve PIN cache state.
 pub(crate) fn disconnect_without_reset(yubikey: YubiKey) {
     let _ = yubikey.disconnect(pcsc::Disposition::LeaveCard);
+    poke_ssh_agent();
 }
 
 fn request_pin<E, E2>(
@@ -336,7 +411,7 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
                         .with_prompt(fl!("mgr-choose-new-pin"))
                         .with_confirmation(fl!("mgr-repeat-new-pin"), fl!("mgr-pin-mismatch"))
                         .interact()
-                        .map(|pin| Result::<_, Infallible>::Ok(SecretString::new(pin)))
+                        .map(|pin| Result::<_, Infallible>::Ok(SecretString::from(pin)))
                 },
                 yubikey.serial(),
             )?
@@ -393,27 +468,31 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
 }
 
 /// Parses the certificate to identify the preferred recipient type it corresponds to.
-pub(crate) fn identify_recipient(cert: &Certificate) -> Option<Recipient> {
-    let known_oids = KNOWN_OIDS
-        .iter()
-        .map(|oid| Oid::from(oid).unwrap())
-        .collect::<Vec<_>>();
-
+pub(crate) fn identify_recipient(
+    cert: &Certificate,
+) -> Option<(Recipient, Option<mlkem768p256tag::PqPrivateKey>)> {
     // If the certificate contains any unrecognised critical extensions, reject it: we
     // don't know how to correctly use the identity. In particular, some identities store
     // parts of their private key material in certificate extensions to work around
     // hardware limitations. Not understanding these extensions could lead to encrypting
     // with the wrong protocol and violating security assumptions.
-    let (_, c) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
-    if c.tbs_certificate
-        .extensions()
+    if cert
+        .cert
+        .tbs_certificate
+        .extensions
+        .as_deref()
+        .unwrap_or_default()
         .iter()
-        .any(|ext| ext.critical && !known_oids.contains(&ext.oid))
+        .any(|ext| ext.critical && !KNOWN_OIDS.contains(&ext.extn_id))
     {
         return None;
     }
 
-    Recipient::from_certificate(cert)
+    mlkem768p256tag::Recipient::from_certificate(cert)
+        .map(|(recipient, dk_pq)| (Recipient::MlKem768P256Tag(Box::new(recipient)), Some(dk_pq)))
+        .or_else(|| {
+            p256tag::Recipient::from_certificate(cert).map(|pk| (Recipient::P256Tag(pk), None))
+        })
 }
 
 /// Returns an iterator of keys that are occupying plugin-compatible slots, along with the
@@ -425,7 +504,8 @@ pub(crate) fn list_slots(
         // We only use the retired slots.
         match key.slot() {
             SlotId::Retired(slot) => {
-                let recipient = identify_recipient(key.certificate());
+                let recipient =
+                    identify_recipient(key.certificate()).map(|(recipient, _)| recipient);
                 Some((key, slot, recipient))
             }
             _ => None,
@@ -453,14 +533,9 @@ pub struct Stub {
 impl fmt::Display for Stub {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            bech32::encode(
-                IDENTITY_PREFIX,
-                self.to_bytes().to_base32(),
-                Variant::Bech32,
-            )
-            .expect("HRP is valid")
-            .to_uppercase()
-            .as_str(),
+            bech32_encode(IDENTITY_PREFIX, &self.to_bytes())
+                .to_uppercase()
+                .as_str(),
         )
     }
 }
@@ -480,7 +555,7 @@ impl Stub {
         Stub {
             serial,
             slot,
-            tag: recipient.tag(),
+            tag: recipient.static_tag(),
             identity_index: 0,
         }
     }
@@ -505,10 +580,6 @@ impl Stub {
         bytes.push(self.slot.into());
         bytes.extend_from_slice(&self.tag);
         bytes
-    }
-
-    pub(crate) fn matches(&self, line: &RecipientLine) -> bool {
-        self.tag == line.tag
     }
 
     /// Returns:
@@ -629,29 +700,31 @@ impl Stub {
         };
 
         // Read the pubkey from the YubiKey slot and check it still matches.
-        let (cert, pk) = match Certificate::read(&mut yubikey, SlotId::Retired(self.slot))
-            .ok()
-            .and_then(|cert| {
-                identify_recipient(&cert)
-                    .filter(|recipient| recipient.tag() == self.tag)
-                    .map(|r| (cert, r))
-            }) {
-            Some(pk) => pk,
-            None => {
-                return Ok(Err(identity::Error::Identity {
-                    index: self.identity_index,
-                    message: fl!("plugin-err-yk-stub-mismatch"),
-                }))
-            }
-        };
+        let (cert, (pk, ml_kem_768_dk)) =
+            match Certificate::read(&mut yubikey, SlotId::Retired(self.slot))
+                .ok()
+                .and_then(|cert| {
+                    // Parse as the preferred recipient for each identity type.
+                    identify_recipient(&cert)
+                        .filter(|(recipient, _)| recipient.static_tag() == self.tag)
+                        .map(|r| (cert, r))
+                }) {
+                Some(pk) => pk,
+                None => {
+                    return Ok(Err(identity::Error::Identity {
+                        index: self.identity_index,
+                        message: fl!("plugin-err-yk-stub-mismatch"),
+                    }))
+                }
+            };
 
         Ok(Ok(Some(Connection {
             yubikey,
             cert,
             pk,
             slot: self.slot,
-            tag: self.tag,
             identity_index: self.identity_index,
+            ml_kem_768_dk,
             cached_metadata: None,
             last_touch: None,
         })))
@@ -663,15 +736,24 @@ pub(crate) struct Connection {
     cert: Certificate,
     pk: Recipient,
     slot: RetiredSlotId,
-    tag: [u8; 4],
     identity_index: usize,
+    ml_kem_768_dk: Option<mlkem768p256tag::PqPrivateKey>,
     cached_metadata: Option<Metadata>,
     last_touch: Option<Instant>,
 }
 
 impl Connection {
+    /// Returns the preferred recipient for encrypting to this identity.
     pub(crate) fn recipient(&self) -> &Recipient {
         &self.pk
+    }
+
+    pub(crate) fn stub(&self) -> Stub {
+        Stub::new(self.yubikey.serial(), self.slot, &self.pk)
+    }
+
+    pub(crate) fn ml_kem_768_dk(&self) -> Option<&mlkem768p256tag::PqPrivateKey> {
+        self.ml_kem_768_dk.as_ref()
     }
 
     pub(crate) fn request_pin_if_necessary<E>(
@@ -732,8 +814,10 @@ impl Connection {
         Ok(Ok(()))
     }
 
-    pub(crate) fn unwrap_file_key(&mut self, line: &RecipientLine) -> Result<FileKey, ()> {
-        assert_eq!(self.tag, line.tag);
+    pub(crate) fn p256_ecdh(&mut self, epk_bytes: &[u8]) -> Result<yubikey::Buffer, ()> {
+        // The YubiKey API for performing scalar multiplication takes the point in its
+        // uncompressed SEC-1 encoding.
+        assert_eq!(epk_bytes.len(), 65);
 
         // Check if the touch policy requires a touch.
         let needs_touch = match (
@@ -745,11 +829,9 @@ impl Connection {
             _ => false,
         };
 
-        // The YubiKey API for performing scalar multiplication takes the point in its
-        // uncompressed SEC-1 encoding.
         let shared_secret = match decrypt_data(
             &mut self.yubikey,
-            line.epk_bytes.decompress().as_bytes(),
+            epk_bytes,
             AlgorithmId::EccP256,
             SlotId::Retired(self.slot),
         ) {
@@ -766,20 +848,7 @@ impl Connection {
             }
         }
 
-        let mut salt = vec![];
-        salt.extend_from_slice(line.epk_bytes.as_bytes());
-        salt.extend_from_slice(self.pk.to_encoded().as_bytes());
-
-        let enc_key = hkdf(&salt, STANZA_KEY_LABEL, shared_secret.as_ref());
-
-        // A failure to decrypt is fatal, because we assume that we won't
-        // encounter 32-bit collisions on the key tag embedded in the header.
-        match aead_decrypt(&enc_key, FILE_KEY_BYTES, &line.encrypted_file_key) {
-            Ok(pt) => Ok(TryInto::<[u8; FILE_KEY_BYTES]>::try_into(&pt[..])
-                .unwrap()
-                .into()),
-            Err(_) => Err(()),
-        }
+        Ok(shared_secret)
     }
 
     /// Close this connection without resetting the YubiKey.
@@ -792,9 +861,109 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use yubikey::{piv::RetiredSlotId, Serial};
 
-    use super::Stub;
+    use super::{open_with_agent_retry, Stub};
+
+    fn sharing_violation() -> yubikey::Error {
+        yubikey::Error::PcscError {
+            inner: Some(pcsc::Error::SharingViolation),
+        }
+    }
+
+    #[test]
+    fn reconnect_interrupts_agent_again_after_discovery() {
+        let agent_holds_card = Cell::new(true);
+        let interrupts = Cell::new(0);
+        let attempts = Cell::new(0);
+
+        // Model discovery followed by opening the selected reader. Releasing the
+        // discovery connection lets the SSH agent reclaim the card before selection.
+        for _ in 0..2 {
+            let result = open_with_agent_retry(
+                || {
+                    attempts.set(attempts.get() + 1);
+                    if agent_holds_card.get() {
+                        Err(sharing_violation())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    interrupts.set(interrupts.get() + 1);
+                    agent_holds_card.set(false);
+                    true
+                },
+            );
+            assert!(result.is_ok());
+            agent_holds_card.set(true);
+        }
+        assert_eq!(interrupts.get(), 2);
+        assert_eq!(attempts.get(), 4);
+    }
+
+    #[test]
+    fn uncontended_connection_does_not_interrupt_agents() {
+        assert!(open_with_agent_retry(
+            || Ok(()),
+            || panic!("an uncontended connection should not interrupt agents"),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn connection_errors_do_not_interrupt_agents() {
+        let result = open_with_agent_retry::<()>(
+            || Err(yubikey::Error::NotFound),
+            || panic!("only sharing violations should interrupt agents"),
+        );
+        assert!(matches!(result, Err(yubikey::Error::NotFound)));
+    }
+
+    #[test]
+    fn sharing_violation_without_agent_is_not_retried() {
+        let attempts = Cell::new(0);
+        let result = open_with_agent_retry::<()>(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(sharing_violation())
+            },
+            || false,
+        );
+        assert!(matches!(
+            result,
+            Err(yubikey::Error::PcscError {
+                inner: Some(pcsc::Error::SharingViolation),
+            })
+        ));
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn failed_connection_retry_is_returned() {
+        let attempts = Cell::new(0);
+        let interrupts = Cell::new(0);
+        let result = open_with_agent_retry::<()>(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(sharing_violation())
+            },
+            || {
+                interrupts.set(interrupts.get() + 1);
+                true
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(yubikey::Error::PcscError {
+                inner: Some(pcsc::Error::SharingViolation),
+            })
+        ));
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(interrupts.get(), 1);
+    }
 
     #[test]
     fn stub_round_trip() {
