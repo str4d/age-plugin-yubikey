@@ -14,10 +14,10 @@ use std::iter;
 use std::os::unix::net::UnixStream;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
-use x509_cert::der::oid::ObjectIdentifier;
+use x509_cert::der::{oid::ObjectIdentifier, Encode};
 use yubikey::{
     certificate::Certificate,
-    piv::{decrypt_data, AlgorithmId, RetiredSlotId, SlotId},
+    piv::{decrypt_data, AlgorithmId, ManagementAlgorithmId, RetiredSlotId, SlotId},
     reader::{Context, Reader},
     Key, MgmKey, PinPolicy, Serial, TouchPolicy, YubiKey,
 };
@@ -30,6 +30,42 @@ use crate::{
     util::{otp_serial_prefix, Metadata, POLICY_EXTENSION_OID},
     Recipient, IDENTITY_PREFIX,
 };
+
+fn metadata_matches(
+    algorithm: ManagementAlgorithmId,
+    reported: Option<&[u8]>,
+    expected: &[u8],
+) -> bool {
+    algorithm == ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256)
+        && reported == Some(expected)
+}
+
+fn checked_recipient(
+    yubikey: &mut YubiKey,
+    slot: SlotId,
+    cert: &Certificate,
+) -> Option<(Recipient, Option<mlkem768p256tag::PqPrivateKey>)> {
+    let (recipient, ml_kem_768_dk) = identify_recipient(cert)?;
+    let expected = cert.subject_pki().to_der().ok()?;
+    match yubikey::piv::metadata(yubikey, slot) {
+        Ok(metadata) => {
+            let reported = metadata
+                .public
+                .as_ref()
+                .and_then(|public| public.to_der().ok());
+            if !metadata_matches(metadata.algorithm, reported.as_deref(), &expected) {
+                return None;
+            }
+        }
+        Err(yubikey::Error::NotSupported)
+            if {
+                let version = yubikey.version();
+                (version.major, version.minor, version.patch) < (5, 2, 3)
+            } => {}
+        Err(_) => return None,
+    }
+    Some((recipient, ml_kem_768_dk))
+}
 
 const ONE_SECOND: Duration = Duration::from_secs(1);
 const FIFTEEN_SECONDS: Duration = Duration::from_secs(15);
@@ -499,7 +535,7 @@ pub(crate) fn identify_recipient(
 pub(crate) fn identify_stub(stub: &Stub) -> Option<Recipient> {
     let mut yubikey = open(Some(stub.serial)).ok()?;
     let cert = Certificate::read(&mut yubikey, SlotId::Retired(stub.slot)).ok()?;
-    let (recipient, _) = identify_recipient(&cert)?;
+    let (recipient, _) = checked_recipient(&mut yubikey, SlotId::Retired(stub.slot), &cert)?;
     (recipient.static_tag() == stub.tag).then_some(recipient)
 }
 
@@ -508,17 +544,22 @@ pub(crate) fn identify_stub(stub: &Stub) -> Option<Recipient> {
 pub(crate) fn list_slots(
     yubikey: &mut YubiKey,
 ) -> Result<impl Iterator<Item = (Key, RetiredSlotId, Option<Recipient>)>, Error> {
-    Ok(Key::list(yubikey)?.into_iter().filter_map(|key| {
-        // We only use the retired slots.
-        match key.slot() {
-            SlotId::Retired(slot) => {
-                let recipient =
-                    identify_recipient(key.certificate()).map(|(recipient, _)| recipient);
-                Some((key, slot, recipient))
+    Ok(Key::list(yubikey)?
+        .into_iter()
+        .filter_map(|key| {
+            // We only use the retired slots.
+            match key.slot() {
+                SlotId::Retired(slot) => {
+                    let recipient =
+                        checked_recipient(yubikey, SlotId::Retired(slot), key.certificate())
+                            .map(|(recipient, _)| recipient);
+                    Some((key, slot, recipient))
+                }
+                _ => None,
             }
-            _ => None,
-        }
-    }))
+        })
+        .collect::<Vec<_>>()
+        .into_iter())
 }
 
 /// Returns an iterator of keys that are compatible with this plugin.
@@ -712,8 +753,7 @@ impl Stub {
             match Certificate::read(&mut yubikey, SlotId::Retired(self.slot))
                 .ok()
                 .and_then(|cert| {
-                    // Parse as the preferred recipient for each identity type.
-                    identify_recipient(&cert)
+                    checked_recipient(&mut yubikey, SlotId::Retired(self.slot), &cert)
                         .filter(|(recipient, _)| recipient.static_tag() == self.tag)
                         .map(|r| (cert, r))
                 }) {
@@ -871,9 +911,12 @@ impl Connection {
 mod tests {
     use std::cell::Cell;
 
-    use yubikey::{piv::RetiredSlotId, Serial};
+    use yubikey::{
+        piv::{AlgorithmId, ManagementAlgorithmId, RetiredSlotId},
+        Serial,
+    };
 
-    use super::{open_with_agent_retry, Stub};
+    use super::{metadata_matches, open_with_agent_retry, Stub};
 
     fn sharing_violation() -> yubikey::Error {
         yubikey::Error::PcscError {
@@ -971,6 +1014,31 @@ mod tests {
         ));
         assert_eq!(attempts.get(), 2);
         assert_eq!(interrupts.get(), 1);
+    }
+
+    #[test]
+    fn metadata_compare_rejects_mismatches() {
+        let expected = [1, 2, 3];
+        assert!(metadata_matches(
+            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+            Some(&expected),
+            &expected,
+        ));
+        assert!(!metadata_matches(
+            ManagementAlgorithmId::PinPuk,
+            Some(&expected),
+            &expected,
+        ));
+        assert!(!metadata_matches(
+            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+            Some(&[4, 5, 6]),
+            &expected,
+        ));
+        assert!(!metadata_matches(
+            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+            None,
+            &expected,
+        ));
     }
 
     #[test]
