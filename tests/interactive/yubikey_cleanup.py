@@ -19,9 +19,18 @@ def openssl(args, data, timeout):
     return p.stdout
 
 
+def certificate_subject(cert, timeout):
+    return openssl(['x509', '-inform', 'DER', '-noout', '-subject', '-nameopt',
+                    'sep_multiline,sname,esc_ctrl,esc_msb'], cert, timeout)
+
+
+def slot_subject(serial, slot, timeout):
+    return certificate_subject(_der(serial, 'certificates', slot, timeout), timeout)
+
+
 def owned_snapshot(serial, slot, name, timeout, version):
     cert = _der(serial, 'certificates', slot, timeout)
-    subject = openssl(['x509', '-inform', 'DER', '-noout', '-subject', '-nameopt', 'sep_multiline'], cert, timeout)
+    subject = certificate_subject(cert, timeout)
     check(re.findall(rb'^\s*CN\s*=\s*(.*?)\s*$', subject, re.M) == [name.encode()],
           f'slot {slot}: certificate does not have this run\'s name; refusing modification')
     if version >= KEY_DELETE_VERSION:

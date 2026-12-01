@@ -79,13 +79,17 @@ def run(binary, machine, commands, timeout, **kwargs):
     return asyncio.run(exchange(binary, machine, commands, timeout, **kwargs))
 
 
-def exercise(binary, identity, recipient, serial, pin, timeout, require_pin=False):
-    # Exercise both ways to address the same key. Unwrap once per PIN-always session.
-    for source in ("add-recipient " + recipient, "add-identity " + identity):
+def exercise(binary, identity, recipient, stanza_type, serial, pin, timeout, require_pin=False, legacy=None):
+    # The stub should wrap to the preferred recipient. Test the legacy encoding
+    # separately so a working preferred stanza can't mask a broken legacy one.
+    sources = [("add-recipient " + recipient, stanza_type), ("add-identity " + identity, stanza_type)]
+    if legacy is not None:
+        sources.append(("add-recipient " + legacy, "piv-p256"))
+    for source, expected in sources:
         key = os.urandom(16)
         wrapped = run(binary, "recipient-v1", [(source,), ("wrap-file-key", key)], timeout)
-        check(len(wrapped) == 1 and wrapped[0][0][:3] == ["recipient-stanza", "0", "piv-p256"],
-              "recipient-v1 did not return a piv-p256 stanza")
+        check(len(wrapped) == 1 and wrapped[0][0][:3] == ["recipient-stanza", "0", expected],
+              f"recipient-v1 did not return a {expected} stanza")
         args, body = wrapped[0]
         commands = [("add-identity " + identity,), (" ".join(args), body)]
         check(run(binary, "identity-v1", commands, timeout, serial=serial, pin=pin, require_pin=require_pin)

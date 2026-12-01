@@ -26,19 +26,28 @@ the token or change credentials. Only use a binary you trust with its PIN.
   supplied; otherwise report `SKIP` and generate with an explicit slot.
 - Drive wizard cancellation, export an existing identity, and decline and
   approve overwriting an identity file in a temporary directory.
-- Force-replace **only the identity just created**, using PIN `always` and touch
-  `cached` (or `always` on firmware without `cached`). Verify the key changed.
+- Check that CLI generation defaults to a hybrid `age1tagpq1…` recipient.
+  Force-replace **only that test identity** with `--type tag`, PIN `always` and
+  touch `cached` (or `always` on firmware without `cached`). Check that its
+  new `age1tag1…` recipient and its identity stub both produce `p256tag` stanzas.
+  Check the `Legacy recipient` comment against the slot certificate: it must
+  appear for a plugin-generated non-hybrid key marked earlier than `0.6.0`, and
+  must be absent otherwise. When present, test that recipient with `piv-p256`.
 - Reissue that test key's certificate with a non-plugin subject and check that
   only `--list-all` or explicit-slot selection includes it. No pre-existing
   external certificate is needed.
-- Generate a new identity through the wizard with `never`/`never`. For each
+- Generate a new hybrid identity through the wizard with `--type tagpq` and
+  `never`/`never`. For each
   identity, wrap random file keys via both the public recipient and the identity
   stub, then decrypt them. Also check that unrelated stanzas are ignored.
 
 One slot is sufficient: the runner cleans and reuses it. Supply a second slot
 (e.g. `--empty-slot 4,5`) to exercise two identities coexisting. To check an
 identity from an earlier build, pass `--prior-identity PATH`; it must describe
-a different slot on the selected token and is never written. The runner prints
+a different slot on the selected token and is never written. If its saved
+recipient is `age1yubikey1…` and the slot now lists `age1tag1…`, the suite wraps
+a file key to the saved recipient and decrypts the resulting `piv-p256` stanza
+with the saved identity. The runner prints
 `RUN`, `PASS`, `SKIP`, and `CLEAN` results. `--binary PATH` selects a different
 binary; the default is `target/debug/age-plugin-yubikey`.
 

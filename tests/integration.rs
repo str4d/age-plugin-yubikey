@@ -23,6 +23,7 @@ fn cli_help_and_version() {
         "--slot",
         "--pin-policy",
         "--touch-policy",
+        "--type",
     ] {
         assert!(help.contains(option), "missing {option} in --help");
     }
@@ -43,6 +44,7 @@ fn cli_rejects_invalid_options_before_device_access() {
         &["-l", "--slot", "21"],
         &["-l", "--pin-policy", "invalid"],
         &["-i", "--touch-policy", "invalid"],
+        &["-l", "-t", "invalid"],
         &["--age-plugin=bogus"],
         &["-l", "--force"],
         &["-i", "--force"],

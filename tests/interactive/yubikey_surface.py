@@ -12,7 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from yubikey_cleanup import authenticated_ykman, cleanup_owned, openssl, owned_snapshot
+from yubikey_cleanup import authenticated_ykman, cleanup_owned, openssl, owned_snapshot, slot_subject
 from yubikey_provision import first_free_slot, generate, preflight, preflight_device, ykman
 from yubikey_protocol import check, exercise
 
@@ -32,6 +32,27 @@ def field(record, label):
     matches = re.findall(r"(?m)^#\s*" + re.escape(label) + r": ([^\n]+)$", record)
     check(len(matches) == 1, f"missing or duplicated {label} field")
     return matches[0]
+
+
+def check_legacy_comment(subject, recipient, *outputs):
+    # The version belongs to this identity, not necessarily to the binary reading it.
+    org = re.search(rb'(?m)^[ \t]*O[ \t]*=[ \t]*(.*)$', subject)
+    ou = re.search(rb'(?m)^[ \t]*OU[ \t]*=[ \t]*(.*)$', subject)
+    version = re.fullmatch(rb'0\.([0-9]+)\.[0-9]+(?:[-+][^\s]+)?', ou[1].strip()) if ou else None
+    required = (recipient.startswith('age1tag1') and org and org[1].strip() == b'age-plugin-yubikey'
+                and version and int(version[1]) < 6)
+    legacy = None
+    for text in outputs:
+        lines = re.findall(r'(?m)^#[ \t]*Legacy recipient:([^\n]*)$', text)
+        if not required:
+            check(not lines, 'unexpected legacy recipient comment for this identity')
+        else:
+            check(len(lines) == 1, 'expected exactly one legacy recipient comment for this identity')
+            value = lines[0].strip()
+            check(re.fullmatch(r'age1yubikey1[0-9a-z]+', value), 'invalid legacy recipient comment')
+            check(legacy is None or value == legacy, 'legacy recipient differs between outputs')
+            legacy = value
+    return legacy
 
 
 def slot_output(binary, serial, slot, timeout):
@@ -94,7 +115,7 @@ class Suite:
                 preflight(self.serial, [slot], self.timeout, self.version)
             print(f"CLEAN slot {slot}: verified empty for this firmware", flush=True)
 
-    def create(self, slot, case, policy, touch, *, first_free=False, wizard=False, replace=False):
+    def create(self, slot, case, policy, touch, *, first_free=False, wizard=False, replace=False, identity_type=None):
         from yubikey_tui import generate_tui
         name = f"surface-{self.nonce}-{slot}-{case}"
         print(f"RUN {case}: slot {slot}, PIN={policy or 'once (default)'}, "
@@ -111,12 +132,14 @@ class Suite:
                                   self.pin, self.timeout, self.version)
         else:
             output = generate(self.binary, self.serial, slot, name, policy, touch, self.pin, self.timeout,
-                              version=self.version, replace_test_key=replace, first_free=first_free)
+                              version=self.version, replace_test_key=replace, first_free=first_free,
+                              identity_type=identity_type)
         self.owned[slot] = (name, self.snapshot(slot, name))
         del self.pending[slot]
         record = self.read(slot)
         identity, _, stub, recipient = record
-        check(recipient.startswith("age1yubikey1"), "wrong recipient type")
+        expected_hrp = 'age1tag1' if identity_type == 'tag' else 'age1tagpq1'
+        check(recipient.startswith(expected_hrp), f'expected a {expected_hrp} recipient')
         check(stub in output.splitlines() and recipient in output, "generation and later reads disagree")
         check(field(identity, "Name") == name and field(identity, "Created").strip(), "wrong certificate metadata")
         for label, expected in [("PIN policy", policy or 'once'), ("Touch policy", touch or 'always')]:
@@ -125,7 +148,7 @@ class Suite:
             check(stub != old_stub and recipient != old_recipient, "--force did not replace the key")
         self.check_lists(record)
         cli(self.binary, ["--generate", "--serial", self.serial, "--slot", str(slot)], self.timeout, "is not empty")
-        self.round_trip(record)
+        self.round_trip(slot, record, output)
         print(f"PASS {case}: generation, metadata, lists, overwrite refusal, wrap/unwrap", flush=True)
         return record
 
@@ -143,11 +166,16 @@ class Suite:
             check(((identity if flag == "--identity" else listing) in scoped) == expect,
                   f"{flag} did not apply the expected ownership filter")
 
-    def round_trip(self, record):
-        identity, _, stub, recipient = record
-        policy = field(identity, "PIN policy").split()[0]
-        exercise(self.binary, stub, recipient, self.serial, None if policy == "Never" else self.pin,
-                 self.timeout, require_pin=policy == "Always")
+    def round_trip(self, slot, record, *other_outputs, prior_recipient=None):
+        identity, listing, stub, recipient = record
+        policy = field(identity, 'PIN policy').split()[0]
+        stanza_type = 'p256tag' if recipient.startswith('age1tag1') else 'mlkem768p256tag'
+        subject = slot_subject(self.serial, slot, self.timeout)
+        legacy = check_legacy_comment(subject, recipient, identity, listing, *other_outputs)
+        if prior_recipient is not None and prior_recipient != recipient:
+            check(legacy == prior_recipient, 'legacy recipient does not match the saved identity file')
+        exercise(self.binary, stub, recipient, stanza_type, self.serial, None if policy == 'Never' else self.pin,
+                 self.timeout, require_pin=policy == 'Always', legacy=legacy)
 
     def external_certificate(self, slot, record):
         # Reissue only our own test certificate with a non-plugin subject. Supply
@@ -168,7 +196,7 @@ class Suite:
         external = self.read(slot)
         check(external[2:] == record[2:], 'reissuing only the certificate changed the recipient')
         self.check_lists(external, external=True)
-        self.round_trip(external)
+        self.round_trip(slot, external)
         print('PASS external certificate: list filtering, explicit identity and decryption', flush=True)
 
 
@@ -184,9 +212,9 @@ def hardware(binary, opts, pin):
         check(loc and loc[1] == serial and 1 <= int(loc[2]) <= 20 and int(loc[2]) not in allowed,
               'prior fixture must refer to a separate existing slot on the selected device')
         record = suite.read(int(loc[2]))
-        check((prior.strip().splitlines()[-1], field(prior, 'Recipient')) == record[2:],
-              'prior identity file no longer matches the token')
-        suite.round_trip(record)
+        saved_recipient = field(prior, 'Recipient')
+        check(prior.strip().splitlines()[-1] == record[2], 'prior identity stub no longer matches the token')
+        suite.round_trip(int(loc[2]), record, prior_recipient=saved_recipient)
         print('PASS prior identity file and recipient', flush=True)
     else:
         print('SKIP prior identity: no earlier identity file supplied', flush=True)
@@ -205,7 +233,7 @@ def hardware(binary, opts, pin):
         touch = 'cached' if version >= (4, 3, 0) else 'always'
         if touch != 'cached':
             print('SKIP cached touch: unsupported by this firmware', flush=True)
-        record = suite.create(slot, 'force', 'always', touch, replace=True)
+        record = suite.create(slot, 'force', 'always', touch, replace=True, identity_type='tag')
         suite.external_certificate(slot, record)
         if others:
             wizard_slot = others[0]

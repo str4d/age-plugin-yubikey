@@ -20,6 +20,36 @@ class SlotArgumentTests(unittest.TestCase):
                 surface.parse_empty_slots(value)
 
 
+class LegacyCommentTests(unittest.TestCase):
+    def test_nonhybrid_keys_on_either_side_of_the_version_boundary(self):
+        recipient = 'age1tag1test'
+        legacy = 'age1yubikey1test'
+        comment = '# Legacy recipient: ' + legacy
+        for marker, required in [('0.5.1', True), ('0.6.0', False), ('0.10.0', False), ('1.0.0', False)]:
+            subject = f'subject=\n    O=age-plugin-yubikey\n    OU={marker}\n'.encode()
+            with self.subTest(marker=marker):
+                output = comment if required else ''
+                self.assertEqual(surface.check_legacy_comment(subject, recipient, output, output),
+                                 legacy if required else None)
+                with self.assertRaises(AssertionError):
+                    surface.check_legacy_comment(subject, recipient, output, '' if required else comment)
+
+    def test_hybrid_and_external_keys_never_display_the_comment(self):
+        for recipient, org in [('age1tagpq1test', 'age-plugin-yubikey'), ('age1tag1test', 'external')]:
+            subject = f'subject=\n    O={org}\n    OU=0.5.1\n'.encode()
+            with self.subTest(recipient=recipient, org=org):
+                self.assertIsNone(surface.check_legacy_comment(subject, recipient, ''))
+                with self.assertRaises(AssertionError):
+                    surface.check_legacy_comment(subject, recipient, '# Legacy recipient: age1yubikey1test')
+
+    def test_legacy_recipient_must_agree_across_outputs(self):
+        subject = b'subject=\n    O=age-plugin-yubikey\n    OU=0.5.1\n'
+        line = '# Legacy recipient: age1yubikey1test'
+        for bad in [line + '\n' + line, line + 'other', '# Legacy recipient:', '# Legacy recipient: age1tag1test']:
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                surface.check_legacy_comment(subject, 'age1tag1test', line, bad)
+
+
 class SuiteTests(unittest.TestCase):
     def run_schedule(self, slots, *, fail_at=None):
         opts = SimpleNamespace(serial='123', timeout=2, empty_slot=slots, prior_identity=None)

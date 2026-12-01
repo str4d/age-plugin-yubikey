@@ -72,10 +72,13 @@ def exercise_tui(binary, serial, slot, name, stub, recipient, timeout):
 def generate_tui(binary, serial, slot, name, pin_policy, touch_policy, pin, timeout, version):
     # Set menu defaults through supported options, then verify the selected values before accepting.
     preflight(serial, [slot], timeout, version)
-    args = ["--pin-policy", pin_policy, "--touch-policy", touch_policy]
+    args = ["--type", "tagpq", "--pin-policy", pin_policy, "--touch-policy", touch_policy]
     with TemporaryDirectory() as tmp:
         with wizard(binary, tmp, timeout, args) as p:
             choose_slot(p, serial, slot, "Empty)")
+            p.expect_exact("Select the identity type")
+            highlighted(p, "tagpq\r\n")
+            p.send("\r")
             p.expect_exact("Name this identity")
             p.send(name + "\r")
             for prompt, value in [("Select a PIN policy", pin_policy), ("Select a touch policy", touch_policy)]:

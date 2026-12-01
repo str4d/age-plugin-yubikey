@@ -70,7 +70,7 @@ def first_free_slot(serial, allowed, timeout, version):
 
 
 def generate(binary, serial, slot, name, pin_policy, touch_policy, pin, timeout, *,
-             version, replace_test_key=False, first_free=False):
+             version, replace_test_key=False, first_free=False, identity_type=None):
     import pexpect
 
     if first_free:
@@ -85,6 +85,8 @@ def generate(binary, serial, slot, name, pin_policy, touch_policy, pin, timeout,
         args += ["--touch-policy", touch_policy]
     if not first_free:
         args += ["--slot", str(slot)]
+    if identity_type is not None:
+        args += ['--type', identity_type]
     if replace_test_key:
         args.append("--force")
     child = pexpect.spawn(str(binary), args, encoding="utf-8", timeout=timeout,
