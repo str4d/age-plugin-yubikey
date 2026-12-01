@@ -3,9 +3,9 @@ use std::fmt;
 use age_core::{
     format::{FileKey, Stanza},
     primitives::{bech32_encode_to_fmt, hpke_open, hpke_seal},
-    secrecy::{zeroize::Zeroize, ExposeSecret},
+    secrecy::{ExposeSecret, zeroize::Zeroize},
 };
-use base64::{prelude::BASE64_STANDARD_NO_PAD, Engine};
+use base64::{Engine, prelude::BASE64_STANDARD_NO_PAD};
 use hpke::{Deserializable, Serializable};
 use ml_kem::{KemCore, MlKem768, MlKem768Params};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -17,8 +17,8 @@ use yubikey::Certificate;
 
 use crate::{
     key::{self, Connection},
-    native::{stanza_tag, StanzaVersion, YubiKeyKemPrivateKey},
-    recipient::{static_tag, TAG_BYTES},
+    native::{StanzaVersion, YubiKeyKemPrivateKey, stanza_tag},
+    recipient::{TAG_BYTES, static_tag},
     util::base64_arg,
 };
 

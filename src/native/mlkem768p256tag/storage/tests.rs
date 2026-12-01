@@ -4,8 +4,8 @@ use p256::pkcs8::EncodePublicKey;
 use x509_cert::{der::Decode, spki::SubjectPublicKeyInfoRef};
 
 use super::{
-    expand_pq_key, p256_spki, private_key, public_key, public_key_der, Recipient, PRIVATE_PREFIX,
-    PUBLIC_PREFIX,
+    PRIVATE_PREFIX, PUBLIC_PREFIX, Recipient, expand_pq_key, p256_spki, private_key, public_key,
+    public_key_der,
 };
 
 fn recipient(seed: &[u8; 64]) -> Recipient {
@@ -73,7 +73,7 @@ fn seed_only_private_key_matches_certificate_public_key() {
 
 #[test]
 fn private_key_rejects_pkcs8_attributes() {
-    use x509_cert::der::{asn1::AnyRef, Encode, Tag};
+    use x509_cert::der::{Encode, Tag, asn1::AnyRef};
 
     let seed = [7; 64];
     let recipient = recipient(&seed);

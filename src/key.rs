@@ -2,7 +2,7 @@
 
 use age_core::primitives::bech32_encode;
 use age_core::secrecy::{ExposeSecret, SecretString};
-use age_plugin::{identity, Callbacks};
+use age_plugin::{Callbacks, identity};
 use dialoguer::Password;
 use log::{debug, error, warn};
 use std::convert::Infallible;
@@ -16,21 +16,21 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 use x509_cert::der::{oid::ObjectIdentifier, referenced::OwnedToRef};
 use yubikey::{
-    certificate::Certificate,
-    piv::{decrypt_data, AlgorithmId, RetiredSlotId, SlotId},
-    reader::{Context, Reader},
     Key, MgmKey, PinPolicy, Serial, TouchPolicy, YubiKey,
+    certificate::Certificate,
+    piv::{AlgorithmId, RetiredSlotId, SlotId, decrypt_data},
+    reader::{Context, Reader},
 };
 
 use crate::{
+    IDENTITY_PREFIX, Recipient,
     error::Error,
     fl,
     native::{mlkem768p256tag, p256tag},
     piv_data::SlotDataClassification,
     piv_p256,
     recipient::TAG_BYTES,
-    util::{otp_serial_prefix, Metadata, POLICY_EXTENSION_OID},
-    Recipient, IDENTITY_PREFIX,
+    util::{Metadata, POLICY_EXTENSION_OID, otp_serial_prefix},
 };
 
 fn metadata_matches(
@@ -273,13 +273,12 @@ fn open_by_serial(serial: Serial) -> Result<YubiKey, yubikey::Error> {
                 Err(e) => {
                     // Save the first error we see that indicates we might have been able
                     // to find a matching YubiKey.
-                    if open_error.is_none() {
-                        if let yubikey::Error::PcscError {
+                    if open_error.is_none()
+                        && let yubikey::Error::PcscError {
                             inner: Some(pcsc::Error::SharingViolation),
                         } = e
-                        {
-                            open_error = Some(e);
-                        }
+                    {
+                        open_error = Some(e);
                     }
                     continue;
                 }
@@ -812,7 +811,7 @@ impl Stub {
                                     "plugin-err-yk-opening",
                                     yubikey_serial = self.serial.to_string(),
                                 ),
-                            }))
+                            }));
                         }
                     }
 
@@ -863,7 +862,7 @@ impl Stub {
                                         "plugin-err-yk-timed-out",
                                         yubikey_serial = self.serial.to_string(),
                                     ),
-                                }))
+                                }));
                             }
                             _ => sleep(ONE_SECOND),
                         }
@@ -877,7 +876,7 @@ impl Stub {
                         "plugin-err-yk-opening",
                         yubikey_serial = self.serial.to_string(),
                     ),
-                }))
+                }));
             }
         };
 
@@ -902,7 +901,7 @@ impl Stub {
                 return Ok(Err(identity::Error::Identity {
                     index: self.identity_index,
                     message: fl!("plugin-err-yk-stub-mismatch"),
-                }))
+                }));
             }
         };
 
@@ -1001,7 +1000,7 @@ impl Connection {
                         return Ok(Err(identity::Error::Identity {
                             index: self.identity_index,
                             message: format!("{:?}", Error::YubiKey(error)),
-                        }))
+                        }));
                     }
                 }
             }
@@ -1036,7 +1035,7 @@ impl Connection {
                         "plugin-err-pin-required",
                         yubikey_serial = self.yubikey.serial().to_string(),
                     ),
-                }))
+                }));
             }
         };
         if let Err(e) = self.yubikey.verify_pin(pin.expose_secret().as_bytes()) {
@@ -1074,12 +1073,11 @@ impl Connection {
         };
 
         // If we requested a touch and reached here, the user touched the YubiKey.
-        if needs_touch {
-            if let Some(TouchPolicy::Cached) =
+        if needs_touch
+            && let Some(TouchPolicy::Cached) =
                 self.cached_metadata.as_ref().and_then(|m| m.touch_policy)
-            {
-                self.last_touch = Some(Instant::now());
-            }
+        {
+            self.last_touch = Some(Instant::now());
         }
 
         Ok(shared_secret)
@@ -1097,9 +1095,9 @@ impl Connection {
 mod tests {
     use std::cell::Cell;
 
-    use yubikey::{piv::AlgorithmId, piv::ManagementAlgorithmId, piv::RetiredSlotId, Serial};
+    use yubikey::{Serial, piv::AlgorithmId, piv::ManagementAlgorithmId, piv::RetiredSlotId};
 
-    use super::{metadata_matches, open_with_agent_retry, Stub, StubBinding};
+    use super::{Stub, StubBinding, metadata_matches, open_with_agent_retry};
 
     fn sharing_violation() -> yubikey::Error {
         yubikey::Error::PcscError {
@@ -1140,11 +1138,13 @@ mod tests {
 
     #[test]
     fn uncontended_connection_does_not_interrupt_agents() {
-        assert!(open_with_agent_retry(
-            || Ok(()),
-            || panic!("an uncontended connection should not interrupt agents"),
-        )
-        .is_ok());
+        assert!(
+            open_with_agent_retry(
+                || Ok(()),
+                || panic!("an uncontended connection should not interrupt agents"),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1223,21 +1223,25 @@ mod tests {
     #[test]
     fn metadata_compare_rejects_firmware_mismatches() {
         let expected = [1, 2, 3];
-        assert!(metadata_matches(
-            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
-            Some(&expected),
-            &expected,
-        )
-        .unwrap());
+        assert!(
+            metadata_matches(
+                ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+                Some(&expected),
+                &expected,
+            )
+            .unwrap()
+        );
         assert!(
             !metadata_matches(ManagementAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap()
         );
-        assert!(!metadata_matches(
-            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
-            Some(&[4, 5, 6]),
-            &expected,
-        )
-        .unwrap());
+        assert!(
+            !metadata_matches(
+                ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+                Some(&[4, 5, 6]),
+                &expected,
+            )
+            .unwrap()
+        );
     }
 
     fn stub(binding: StubBinding) -> Stub {

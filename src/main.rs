@@ -7,12 +7,12 @@ use age_plugin::run_state_machine;
 use dialoguer::{Confirm, Input, Select};
 use gumdrop::Options;
 use i18n_embed::{
-    fluent::{fluent_language_loader, FluentLanguageLoader},
     DesktopLanguageRequester,
+    fluent::{FluentLanguageLoader, fluent_language_loader},
 };
 use lazy_static::lazy_static;
 use rust_embed::RustEmbed;
-use yubikey::{piv::RetiredSlotId, reader::Context, PinPolicy, Serial, TouchPolicy};
+use yubikey::{PinPolicy, Serial, TouchPolicy, piv::RetiredSlotId, reader::Context};
 
 mod builder;
 mod error;
@@ -260,10 +260,10 @@ fn print_multiple(
     let mut printed = 0;
     for reader in readers.iter()?.filter(key::filter_connected) {
         let mut yubikey = key::open_connection(&reader)?;
-        if let Some(serial) = serial {
-            if yubikey.serial() != serial {
-                continue;
-            }
+        if let Some(serial) = serial
+            && yubikey.serial() != serial
+        {
+            continue;
         }
 
         for (key, slot, recipient) in key::list_compatible(&mut yubikey)? {

@@ -4,14 +4,14 @@ use age_core::secrecy::zeroize::Zeroizing;
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use p256::pkcs8::EncodePublicKey;
 use x509_cert::spki::SubjectPublicKeyInfoRef;
-use yubikey::{piv::SlotId, PinPolicy, YubiKey};
+use yubikey::{PinPolicy, YubiKey, piv::SlotId};
 
 use crate::{
     error::Error,
     piv_data::{self, SlotData},
 };
 
-use super::{expand_pq_key, PqPrivateKey, Recipient};
+use super::{PqPrivateKey, Recipient, expand_pq_key};
 
 #[cfg(test)]
 mod tests;
@@ -112,9 +112,9 @@ fn private_key_der(seed: &[u8; 64]) -> Zeroizing<Vec<u8>> {
 fn private_seed(bytes: &[u8]) -> Result<Zeroizing<[u8; 64]>, Error> {
     use x509_cert::{
         der::{
+            Decode, Reader,
             asn1::{AnyRef, OctetStringRef},
             oid::ObjectIdentifier,
-            Decode, Reader,
         },
         spki::AlgorithmIdentifierRef,
     };

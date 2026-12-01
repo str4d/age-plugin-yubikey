@@ -4,7 +4,7 @@ use sha2::Digest;
 
 use std::fmt;
 
-use crate::recipient::{static_tag, TAG_BYTES};
+use crate::recipient::{TAG_BYTES, static_tag};
 
 const RECIPIENT_PREFIX: bech32::Hrp = bech32::Hrp::parse_unchecked("age1yubikey");
 

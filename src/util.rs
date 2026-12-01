@@ -1,22 +1,21 @@
 use std::fmt;
 
-use base64::{prelude::BASE64_STANDARD_NO_PAD, Engine};
+use base64::{Engine, prelude::BASE64_STANDARD_NO_PAD};
 use p256::pkcs8::{AssociatedOid, ObjectIdentifier};
 use x509_cert::{
     der::{
-        self,
-        oid::db::rfc4519::{COMMON_NAME, ORGANIZATIONAL_UNIT_NAME, ORGANIZATION_NAME},
-        Decode, Encode,
+        self, Decode, Encode,
+        oid::db::rfc4519::{COMMON_NAME, ORGANIZATION_NAME, ORGANIZATIONAL_UNIT_NAME},
     },
-    ext::{pkix::name::DirectoryString, AsExtension},
+    ext::{AsExtension, pkix::name::DirectoryString},
 };
 use yubikey::{
-    piv::{RetiredSlotId, SlotId},
     Certificate, PinPolicy, Serial, TouchPolicy, YubiKey,
+    piv::{RetiredSlotId, SlotId},
 };
 
 use crate::fl;
-use crate::{error::Error, key::Stub, Recipient, BINARY_NAME, USABLE_SLOTS};
+use crate::{BINARY_NAME, Recipient, USABLE_SLOTS, error::Error, key::Stub};
 
 pub(crate) const POLICY_EXTENSION_OID: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.41482.3.8");

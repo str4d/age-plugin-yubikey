@@ -1,4 +1,4 @@
-use yubikey::{piv::RetiredSlotId, Buffer, YubiKey};
+use yubikey::{Buffer, YubiKey, piv::RetiredSlotId};
 
 use crate::error::Error;
 

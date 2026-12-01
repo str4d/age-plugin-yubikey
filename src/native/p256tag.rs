@@ -4,20 +4,20 @@ use std::marker::PhantomData;
 use age_core::{
     format::{FileKey, Stanza},
     primitives::{bech32_encode_to_fmt, hpke_open, hpke_seal},
-    secrecy::{zeroize::Zeroize, ExposeSecret},
+    secrecy::{ExposeSecret, zeroize::Zeroize},
 };
-use base64::{prelude::BASE64_STANDARD_NO_PAD, Engine};
+use base64::{Engine, prelude::BASE64_STANDARD_NO_PAD};
 use hpke::{Deserializable, Serializable};
 use p256::{
-    elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint},
     EncodedPoint,
+    elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint},
 };
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 use yubikey::Certificate;
 
-use super::{stanza_tag, StanzaVersion, YubiKeyKemPrivateKey};
+use super::{StanzaVersion, YubiKeyKemPrivateKey, stanza_tag};
 use crate::{
     key::{self, Connection},
     recipient::static_tag,

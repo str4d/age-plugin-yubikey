@@ -5,13 +5,13 @@ use age_core::{
     plugin,
     secrecy::SecretString,
 };
-use age_plugin::{identity, Callbacks};
+use age_plugin::{Callbacks, identity};
 use hpke::{Kem, Serializable};
 use rand::rngs::OsRng;
-use yubikey::{piv::RetiredSlotId, Serial};
+use yubikey::{Serial, piv::RetiredSlotId};
 
 use super::{IdentityPlugin, IdentityPluginV1, SupportedStanza};
-use crate::{key, native::p256tag, piv_p256, Recipient};
+use crate::{Recipient, key, native::p256tag, piv_p256};
 
 /// Any callback would indicate an unexpected attempt to access a token or prompt.
 struct NoCallbacks;

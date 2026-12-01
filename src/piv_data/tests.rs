@@ -1,11 +1,11 @@
 use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
 };
 use age_core::secrecy::zeroize::Zeroizing;
 use yubikey::piv::{RetiredSlotId, SlotId};
 
-use super::{encode_iris, parse_iris, Entry, SlotData, HYBRID_ENTRY, MAGIC};
+use super::{Entry, HYBRID_ENTRY, MAGIC, SlotData, encode_iris, parse_iris};
 
 fn object() -> SlotData {
     SlotData::new(SlotId::Retired(RetiredSlotId::R1), b"public key SPKI")
@@ -212,10 +212,10 @@ impl super::ObjectStore for IrisStore {
     fn read_object(&mut self, id: u32) -> Result<Option<yubikey::Buffer>, crate::error::Error> {
         assert_eq!(id, super::IRIS_OBJECT);
         self.reads += 1;
-        if self.writes > 0 {
-            if let Some(result) = self.readback.take() {
-                return result;
-            }
+        if self.writes > 0
+            && let Some(result) = self.readback.take()
+        {
+            return result;
         }
         Ok(self.object.clone())
     }
@@ -445,7 +445,9 @@ fn every_hybrid_storage_error_has_a_distinct_message() {
         assert!(!message.is_empty());
         assert!(!messages[..i].contains(message), "{message}");
     }
-    assert!(Error::PivDataWriteMismatch
-        .hybrid_storage_message()
-        .is_none());
+    assert!(
+        Error::PivDataWriteMismatch
+            .hybrid_storage_message()
+            .is_none()
+    );
 }

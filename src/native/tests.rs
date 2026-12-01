@@ -3,12 +3,12 @@ use age_core::{
     primitives::hpke_seal,
     secrecy::ExposeSecret,
 };
-use base64::{prelude::BASE64_STANDARD_NO_PAD, Engine};
+use base64::{Engine, prelude::BASE64_STANDARD_NO_PAD};
 use hpke::{Kem, Serializable};
 use rand::rngs::OsRng;
-use yubikey::{piv::RetiredSlotId, Serial};
+use yubikey::{Serial, piv::RetiredSlotId};
 
-use super::{mlkem768p256tag, p256tag, StanzaVersion};
+use super::{StanzaVersion, mlkem768p256tag, p256tag};
 use crate::{key, plugin::SupportedStanza, recipient::Recipient};
 
 trait TaggedRecipient {

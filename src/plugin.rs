@@ -1,16 +1,16 @@
 use age_core::format::{FileKey, Stanza};
 use age_plugin::{
+    Callbacks, PluginHandler,
     identity::{self, IdentityPluginV1},
     recipient::{self, RecipientPluginV1},
-    Callbacks, PluginHandler,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
 
 use crate::{
-    fl, key,
+    PLUGIN_NAME, Recipient, fl, key,
     native::{mlkem768p256tag, p256tag},
-    piv_p256, Recipient, PLUGIN_NAME,
+    piv_p256,
 };
 
 #[cfg(test)]

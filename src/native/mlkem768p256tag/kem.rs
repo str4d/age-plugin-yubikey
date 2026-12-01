@@ -1,19 +1,19 @@
 use std::marker::PhantomData;
 
 use age_core::secrecy::zeroize::Zeroize;
-use hpke::{kem::SharedSecret, Deserializable, HpkeError, Serializable};
+use hpke::{Deserializable, HpkeError, Serializable, kem::SharedSecret};
 use ml_kem::{
-    kem::{Decapsulate, Encapsulate},
     Ciphertext, EncodedSizeUser, KemCore, MlKem768,
+    kem::{Decapsulate, Encapsulate},
 };
 use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use rand::{CryptoRng, RngCore};
 use sha2::digest::XofReader;
 use sha3::{
-    digest::{ExtendableOutput, FixedOutput, OutputSizeUser, Update},
     Sha3_256, Shake256,
+    digest::{ExtendableOutput, FixedOutput, OutputSizeUser, Update},
 };
-use typenum::{Unsigned, U32, U65};
+use typenum::{U32, U65, Unsigned};
 
 use crate::native::YubiKeyKemPrivateKey;
 
@@ -374,10 +374,10 @@ mod test_vectors;
 #[cfg(test)]
 mod tests {
     use age_core::primitives::{hpke_open, hpke_seal};
-    use hpke::{rand_core, Deserializable, HpkeError, Kem, Serializable};
-    use rand::{rngs::OsRng, CryptoRng, RngCore};
+    use hpke::{Deserializable, HpkeError, Kem, Serializable, rand_core};
+    use rand::{CryptoRng, RngCore, rngs::OsRng};
 
-    use super::{test_vectors::TEST_VECTORS, MlKem768P256, PrivateKey, PublicKey};
+    use super::{MlKem768P256, PrivateKey, PublicKey, test_vectors::TEST_VECTORS};
 
     #[test]
     fn hpke_round_trip() {

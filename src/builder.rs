@@ -2,25 +2,25 @@ use std::{fmt, str::FromStr, time::SystemTime};
 
 use age_core::secrecy::zeroize::Zeroizing;
 use dialoguer::Password;
-use rand::{rngs::OsRng, RngCore};
+use rand::{RngCore, rngs::OsRng};
 use x509_cert::{
     der::referenced::OwnedToRef, serial_number::SerialNumber, spki::SubjectPublicKeyInfoRef,
     time::Validity,
 };
 use yubikey::{
-    certificate::Certificate,
-    piv::{generate as yubikey_generate, AlgorithmId, RetiredSlotId, SlotId},
     PinPolicy, TouchPolicy, YubiKey,
+    certificate::Certificate,
+    piv::{AlgorithmId, RetiredSlotId, SlotId, generate as yubikey_generate},
 };
 
 use crate::{
+    Recipient, USABLE_SLOTS,
     error::Error,
     fl,
     key::{self, Stub},
     native::{mlkem768p256tag, p256tag},
     piv_data::SlotOccupancy,
     util::{Metadata, UsagePolicies},
-    Recipient, USABLE_SLOTS,
 };
 
 mod certificate;
@@ -28,7 +28,7 @@ use certificate::subject as certificate_subject;
 
 #[cfg(test)]
 mod tests {
-    use super::{slot_is_occupied, SlotOccupancy};
+    use super::{SlotOccupancy, slot_is_occupied};
 
     #[test]
     fn empty_slot_is_available() {
@@ -226,8 +226,7 @@ impl IdentityBuilder {
         };
         let cert = if identity_type == IdentityType::TagPq {
             use x509_cert::ext::AsExtension;
-            let mut extensions =
-                vec![policies.to_extension(&subject, &[]).map_err(Error::Build)?];
+            let mut extensions = vec![policies.to_extension(&subject, &[]).map_err(Error::Build)?];
             extensions.extend(pq_extension);
             let cert = certificate::unsigned(serial, validity, subject, generated, extensions);
             cert.write(

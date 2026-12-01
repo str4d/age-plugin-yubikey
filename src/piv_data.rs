@@ -1,13 +1,13 @@
 //! Slot-associated application data and PIN-protected sealing keys from C2SP piv-data.
 
 use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
 };
 use age_core::secrecy::zeroize::Zeroizing;
-use rand::{rngs::OsRng, RngCore};
+use rand::{RngCore, rngs::OsRng};
 use sha2::{Digest, Sha256};
-use yubikey::{piv::SlotId, YubiKey};
+use yubikey::{YubiKey, piv::SlotId};
 
 use crate::error::Error;
 

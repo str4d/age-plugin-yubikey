@@ -3,7 +3,7 @@ use x509_cert::{
     der::{
         self,
         asn1::{Any, Utf8StringRef},
-        oid::db::rfc4519::{COMMON_NAME, ORGANIZATIONAL_UNIT_NAME, ORGANIZATION_NAME},
+        oid::db::rfc4519::{COMMON_NAME, ORGANIZATION_NAME, ORGANIZATIONAL_UNIT_NAME},
     },
     ext::Extension,
     name::{Name, RelativeDistinguishedName},
