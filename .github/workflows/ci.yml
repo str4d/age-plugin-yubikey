@@ -39,7 +39,10 @@ jobs:
           toolchain: stable
         id: stable-toolchain
       - name: Install test dependencies using latest stable Rust
-        run: cargo +${{steps.stable-toolchain.outputs.name}} install rage
+        env:
+          TOOLCHAIN: ${{ steps.stable-toolchain.outputs.name }}
+        shell: bash
+        run: cargo "+$TOOLCHAIN" install rage
       - name: Run tests
         run: cargo test
       - name: Verify working directory is clean
@@ -75,7 +78,10 @@ jobs:
         with:
           toolchain: stable
         id: toolchain
-      - run: rustup override set ${{steps.toolchain.outputs.name}}
+      - run: rustup override set "$TOOLCHAIN"
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
       - name: Install test dependencies
         run: cargo install rage
       - name: Remove lockfile to build with latest dependencies

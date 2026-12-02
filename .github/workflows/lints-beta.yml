@@ -17,7 +17,9 @@ jobs:
         with:
           toolchain: beta
         id: toolchain
-      - run: rustup override set ${{steps.toolchain.outputs.name}}
+      - run: rustup override set "$TOOLCHAIN"
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
       - name: Install build dependencies
         run: sudo apt install libpcsclite-dev
       - name: Clippy (beta)
