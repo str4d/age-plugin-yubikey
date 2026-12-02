@@ -541,7 +541,7 @@ fn main() -> Result<(), Error> {
 
                 let identity_type = match Select::new()
                     .with_prompt(fl!("cli-setup-select-identity-type"))
-                    .items(&types)
+                    .items(types)
                     .default(
                         types
                             .iter()

@@ -28,8 +28,8 @@ age-plugin = "0.8"
 base64 = "0.23"
 bech32 = "0.12"
 chrono = "0.4"
-console = { version = "0.15", default-features = false }
-dialoguer = { version = "0.11", default-features = false, features = ["password"] }
+console = { version = "0.16", default-features = false }
+dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 der = "0.8"
 env_logger = "0.10"
 gumdrop = "0.8"
