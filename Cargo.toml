@@ -31,7 +31,7 @@ chrono = "0.4"
 console = { version = "0.16", default-features = false }
 dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 der = "0.8"
-env_logger = "0.10"
+env_logger = "0.11"
 gumdrop = "0.8"
 hex = "0.4"
 hkdf = "0.13"
