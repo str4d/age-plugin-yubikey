@@ -3,12 +3,18 @@ name: Stable lints
 # We only run these lints on trial-merges of PRs to reduce noise.
 on: pull_request
 
+permissions: {}
+
 jobs:
   clippy:
     name: Clippy (MSRV)
+    permissions:
+      checks: write # Temporary: required by the archived actions-rs/clippy-check action.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: sudo apt install libpcsclite-dev
       - name: Run clippy

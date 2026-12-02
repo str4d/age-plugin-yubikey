@@ -5,9 +5,12 @@ on:
   push:
     branches: main
 
+permissions: {}
+
 jobs:
   test-msrv:
     name: Test MSRV on ${{ matrix.name }}
+    permissions: {}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -26,6 +29,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: sudo apt install ${{ matrix.build_deps }}
         if: matrix.build_deps != ''
@@ -40,6 +45,7 @@ jobs:
 
   test-latest:
     name: Test latest stable on ${{ matrix.name }}
+    permissions: {}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -58,6 +64,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: sudo apt install ${{ matrix.build_deps }}
         if: matrix.build_deps != ''
@@ -76,6 +84,7 @@ jobs:
 
   codecov:
     name: Code coverage
+    permissions: {}
     runs-on: ubuntu-latest
     container:
       image: xd009642/tarpaulin:develop-nightly
@@ -83,6 +92,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: apt update && apt install -y libpcsclite-dev
       - name: Generate coverage report
@@ -99,9 +110,12 @@ jobs:
 
   doc-links:
     name: Intra-doc links
+    permissions: {}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: sudo apt install libpcsclite-dev
       - run: cargo fetch
@@ -111,8 +125,11 @@ jobs:
 
   fmt:
     name: Rustfmt
+    permissions: {}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Check formatting
         run: cargo fmt -- --check

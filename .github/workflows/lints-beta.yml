@@ -3,12 +3,18 @@ name: Beta lints
 # We only run these lints on trial-merges of PRs to reduce noise.
 on: pull_request
 
+permissions: {}
+
 jobs:
   clippy-beta:
     name: Clippy (beta)
+    permissions:
+      checks: write # Temporary: required by the archived actions-rs/clippy-check action.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@beta
         id: toolchain
       - run: rustup override set ${{steps.toolchain.outputs.name}}

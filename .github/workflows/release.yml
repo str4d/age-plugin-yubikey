@@ -11,9 +11,13 @@ on:
         required: true
         default: 'true'
 
+permissions: {}
+
 jobs:
   build:
     name: Publish for ${{ matrix.name }}
+    permissions:
+      contents: write
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -49,6 +53,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         id: toolchain
       - run: rustup override set ${{steps.toolchain.outputs.name}}
@@ -95,6 +101,8 @@ jobs:
 
   deb:
     name: Debian ${{ matrix.name }}
+    permissions:
+      contents: write
     runs-on: ubuntu-20.04
     strategy:
       matrix:
@@ -107,6 +115,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         id: toolchain
       - run: rustup override set ${{steps.toolchain.outputs.name}}
