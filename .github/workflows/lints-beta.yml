@@ -10,10 +10,12 @@ jobs:
     name: Clippy (beta)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@beta
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: beta
         id: toolchain
       - run: rustup override set ${{steps.toolchain.outputs.name}}
       - name: Install build dependencies
