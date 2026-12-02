@@ -177,16 +177,17 @@ pub(crate) fn wait_for_readers() -> Result<Context, Error> {
 fn hunt_agents() -> bool {
     debug!("Sharing violation encountered, looking for agent processes");
 
-    use sysinfo::{ProcessExt, ProcessRefreshKind, RefreshKind, Signal, System, SystemExt};
+    use sysinfo::{ProcessRefreshKind, RefreshKind, Signal, System};
 
     let mut interrupted = false;
 
-    let sys =
-        System::new_with_specifics(RefreshKind::new().with_processes(ProcessRefreshKind::new()));
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().without_tasks()),
+    );
 
     for process in sys.processes().values() {
-        match process.name() {
-            "scdaemon" | "scdaemon.exe" => {
+        match process.name().to_str() {
+            Some("scdaemon" | "scdaemon.exe") => {
                 // gpg-agent runs scdaemon to interact with smart cards. The canonical way
                 // to reload it is `gpgconf --reload scdaemon`, which kills and restarts
                 // the process. We emulate that here with SIGINT (which it listens to).
@@ -198,7 +199,7 @@ fn hunt_agents() -> bool {
                     interrupted = true;
                 }
             }
-            "yubikey-agent" | "yubikey-agent.exe" => {
+            Some("yubikey-agent" | "yubikey-agent.exe") => {
                 // yubikey-agent releases all YubiKey locks when it receives a SIGHUP.
                 match process.kill_with(Signal::Hangup) {
                     Some(true) => {
