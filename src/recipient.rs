@@ -4,10 +4,10 @@ use age_core::format::{FileKey, Stanza};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    PLUGIN_NAME,
     native::{mlkem768p256tag, p256tag},
     piv_p256,
     util::Metadata,
-    PLUGIN_NAME,
 };
 
 pub(crate) const TAG_BYTES: usize = 4;

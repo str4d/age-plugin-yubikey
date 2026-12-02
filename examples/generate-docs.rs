@@ -1,6 +1,6 @@
-use flate2::{write::GzEncoder, Compression};
+use flate2::{Compression, write::GzEncoder};
 use man::prelude::*;
-use std::fs::{create_dir_all, File};
+use std::fs::{File, create_dir_all};
 use std::io::prelude::*;
 
 const MANPAGES_DIR: &str = "./target/manpages";

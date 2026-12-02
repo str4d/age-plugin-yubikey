@@ -23,7 +23,7 @@ to 0.3.0 are beta releases.
   policy is `never`, and the slot certificate only contains public keys.
 
 ### Changed
-- MSRV is now 1.74.0.
+- MSRV is now 1.89.0.
 - The default generated identity type is now the native hybrid tagged recipient
   type (`age1tagpq1..`).
 - Encryption to an identity now uses the preferred recipient type supported for

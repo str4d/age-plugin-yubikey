@@ -5,13 +5,13 @@ use age_core::{
     plugin,
     secrecy::SecretString,
 };
-use age_plugin::{identity, Callbacks};
+use age_plugin::{Callbacks, identity};
 use hpke::{Kem, Serializable};
-use rand::rngs::OsRng;
-use yubikey::{piv::RetiredSlotId, Serial};
+use rand::rng;
+use yubikey::{Serial, piv::RetiredSlotId};
 
 use super::{IdentityPlugin, IdentityPluginV1, SupportedStanza};
-use crate::{key, native::p256tag, piv_p256, Recipient};
+use crate::{Recipient, key, native::p256tag, piv_p256};
 
 /// Any callback would indicate an unexpected attempt to access a token or prompt.
 struct NoCallbacks;
@@ -44,8 +44,9 @@ impl Callbacks<identity::Error> for NoCallbacks {
 }
 
 fn recipient() -> p256tag::Recipient {
-    let (_, pk) = hpke::kem::DhP256HkdfSha256::gen_keypair(&mut OsRng);
-    let point = p256::EncodedPoint::from_bytes(pk.to_bytes()).unwrap();
+    let (_, pk) = hpke::kem::DhP256HkdfSha256::gen_keypair_with_rng(&mut rng());
+    let point =
+        p256::elliptic_curve::sec1::Sec1Point::<p256::NistP256>::from_bytes(pk.to_bytes()).unwrap();
     p256tag::Recipient::from_bytes(point.compress().as_bytes()).unwrap()
 }
 

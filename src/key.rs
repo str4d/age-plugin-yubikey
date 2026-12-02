@@ -2,9 +2,10 @@
 
 use age_core::primitives::bech32_encode;
 use age_core::secrecy::{ExposeSecret, SecretString};
-use age_plugin::{identity, Callbacks};
+use age_plugin::{Callbacks, identity};
 use dialoguer::Password;
 use log::{debug, error, warn};
+use rand::rngs::SysRng;
 use std::convert::Infallible;
 use std::env;
 use std::fmt;
@@ -16,29 +17,29 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 use x509_cert::der::{oid::ObjectIdentifier, referenced::OwnedToRef};
 use yubikey::{
-    certificate::Certificate,
-    piv::{decrypt_data, AlgorithmId, RetiredSlotId, SlotId},
-    reader::{Context, Reader},
     Key, MgmKey, PinPolicy, Serial, TouchPolicy, YubiKey,
+    certificate::Certificate,
+    piv::{AlgorithmId, RetiredSlotId, SlotId, decrypt_data},
+    reader::{Context, Reader},
 };
 
 use crate::{
+    IDENTITY_PREFIX, Recipient,
     error::Error,
     fl,
     native::{mlkem768p256tag, p256tag},
     piv_data::SlotDataClassification,
     piv_p256,
     recipient::TAG_BYTES,
-    util::{otp_serial_prefix, Metadata, POLICY_EXTENSION_OID},
-    Recipient, IDENTITY_PREFIX,
+    util::{Metadata, POLICY_EXTENSION_OID, otp_serial_prefix},
 };
 
 fn metadata_matches(
-    algorithm: yubikey::piv::ManagementAlgorithmId,
+    algorithm: yubikey::piv::SlotAlgorithmId,
     reported: Option<&[u8]>,
     spki: &[u8],
 ) -> Result<bool, Error> {
-    if algorithm != yubikey::piv::ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256) {
+    if algorithm != yubikey::piv::SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256) {
         return Ok(false);
     }
     Ok(reported.ok_or(Error::InvalidPivData)? == spki)
@@ -176,16 +177,17 @@ pub(crate) fn wait_for_readers() -> Result<Context, Error> {
 fn hunt_agents() -> bool {
     debug!("Sharing violation encountered, looking for agent processes");
 
-    use sysinfo::{ProcessExt, ProcessRefreshKind, RefreshKind, Signal, System, SystemExt};
+    use sysinfo::{ProcessRefreshKind, RefreshKind, Signal, System};
 
     let mut interrupted = false;
 
-    let sys =
-        System::new_with_specifics(RefreshKind::new().with_processes(ProcessRefreshKind::new()));
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().without_tasks()),
+    );
 
     for process in sys.processes().values() {
-        match process.name() {
-            "scdaemon" | "scdaemon.exe" => {
+        match process.name().to_str() {
+            Some("scdaemon" | "scdaemon.exe") => {
                 // gpg-agent runs scdaemon to interact with smart cards. The canonical way
                 // to reload it is `gpgconf --reload scdaemon`, which kills and restarts
                 // the process. We emulate that here with SIGINT (which it listens to).
@@ -197,7 +199,7 @@ fn hunt_agents() -> bool {
                     interrupted = true;
                 }
             }
-            "yubikey-agent" | "yubikey-agent.exe" => {
+            Some("yubikey-agent" | "yubikey-agent.exe") => {
                 // yubikey-agent releases all YubiKey locks when it receives a SIGHUP.
                 match process.kill_with(Signal::Hangup) {
                     Some(true) => {
@@ -273,13 +275,12 @@ fn open_by_serial(serial: Serial) -> Result<YubiKey, yubikey::Error> {
                 Err(e) => {
                     // Save the first error we see that indicates we might have been able
                     // to find a matching YubiKey.
-                    if open_error.is_none() {
-                        if let yubikey::Error::PcscError {
+                    if open_error.is_none()
+                        && let yubikey::Error::PcscError {
                             inner: Some(pcsc::Error::SharingViolation),
                         } = e
-                        {
-                            open_error = Some(e);
-                        }
+                    {
+                        open_error = Some(e);
                     }
                     continue;
                 }
@@ -510,23 +511,24 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
     }
 
     match MgmKey::get_protected(yubikey) {
-        Ok(mgm_key) => yubikey.authenticate(mgm_key).map_err(|e| match e {
+        Ok(mgm_key) => yubikey.authenticate(&mgm_key).map_err(|e| match e {
             yubikey::Error::AuthenticationError => Error::ManagementKeyAuth,
             _ => e.into(),
         })?,
         Err(yubikey::Error::AuthenticationError) => Err(Error::ManagementKeyAuth)?,
         _ => {
             // Try to authenticate with the default management key.
+            let default_key = MgmKey::get_default(yubikey)?;
             yubikey
-                .authenticate(MgmKey::default())
+                .authenticate(&default_key)
                 .map_err(|_| Error::CustomManagementKey)?;
 
             // Migrate to a PIN-protected management key.
-            let mgm_key = MgmKey::generate();
+            let mgm_key = MgmKey::generate_for(yubikey, &mut SysRng)?;
             eprintln!();
             eprintln!("{}", fl!("mgr-changing-mgmt-key"));
             eprint!("... ");
-            mgm_key.set_protected(yubikey).map_err(|e| {
+            mgm_key.set_protected(yubikey).inspect_err(|_| {
                 eprintln!(
                     "{}",
                     fl!(
@@ -534,7 +536,6 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
                         management_key = hex::encode(mgm_key.as_ref()),
                     )
                 );
-                e
             })?;
             eprintln!("{}", fl!("mgr-changing-mgmt-key-success"));
         }
@@ -547,9 +548,9 @@ pub(crate) fn manage(yubikey: &mut YubiKey) -> Result<(), Error> {
 pub(crate) fn identify_recipient(cert: &Certificate) -> Option<Recipient> {
     let extensions = cert
         .cert
-        .tbs_certificate
-        .extensions
-        .as_deref()
+        .tbs_certificate()
+        .extensions()
+        .map(Vec::as_slice)
         .unwrap_or_default();
 
     // If the certificate contains any unrecognised critical extensions, reject it: we
@@ -813,7 +814,7 @@ impl Stub {
                                     "plugin-err-yk-opening",
                                     yubikey_serial = self.serial.to_string(),
                                 ),
-                            }))
+                            }));
                         }
                     }
 
@@ -864,7 +865,7 @@ impl Stub {
                                         "plugin-err-yk-timed-out",
                                         yubikey_serial = self.serial.to_string(),
                                     ),
-                                }))
+                                }));
                             }
                             _ => sleep(ONE_SECOND),
                         }
@@ -878,7 +879,7 @@ impl Stub {
                         "plugin-err-yk-opening",
                         yubikey_serial = self.serial.to_string(),
                     ),
-                }))
+                }));
             }
         };
 
@@ -903,7 +904,7 @@ impl Stub {
                 return Ok(Err(identity::Error::Identity {
                     index: self.identity_index,
                     message: fl!("plugin-err-yk-stub-mismatch"),
-                }))
+                }));
             }
         };
 
@@ -1002,7 +1003,7 @@ impl Connection {
                         return Ok(Err(identity::Error::Identity {
                             index: self.identity_index,
                             message: format!("{:?}", Error::YubiKey(error)),
-                        }))
+                        }));
                     }
                 }
             }
@@ -1037,7 +1038,7 @@ impl Connection {
                         "plugin-err-pin-required",
                         yubikey_serial = self.yubikey.serial().to_string(),
                     ),
-                }))
+                }));
             }
         };
         if let Err(e) = self.yubikey.verify_pin(pin.expose_secret().as_bytes()) {
@@ -1075,12 +1076,11 @@ impl Connection {
         };
 
         // If we requested a touch and reached here, the user touched the YubiKey.
-        if needs_touch {
-            if let Some(TouchPolicy::Cached) =
+        if needs_touch
+            && let Some(TouchPolicy::Cached) =
                 self.cached_metadata.as_ref().and_then(|m| m.touch_policy)
-            {
-                self.last_touch = Some(Instant::now());
-            }
+        {
+            self.last_touch = Some(Instant::now());
         }
 
         Ok(shared_secret)
@@ -1098,9 +1098,9 @@ impl Connection {
 mod tests {
     use std::cell::Cell;
 
-    use yubikey::{piv::AlgorithmId, piv::ManagementAlgorithmId, piv::RetiredSlotId, Serial};
+    use yubikey::{Serial, piv::AlgorithmId, piv::RetiredSlotId, piv::SlotAlgorithmId};
 
-    use super::{metadata_matches, open_with_agent_retry, Stub, StubBinding};
+    use super::{Stub, StubBinding, metadata_matches, open_with_agent_retry};
 
     fn sharing_violation() -> yubikey::Error {
         yubikey::Error::PcscError {
@@ -1141,11 +1141,13 @@ mod tests {
 
     #[test]
     fn uncontended_connection_does_not_interrupt_agents() {
-        assert!(open_with_agent_retry(
-            || Ok(()),
-            || panic!("an uncontended connection should not interrupt agents"),
-        )
-        .is_ok());
+        assert!(
+            open_with_agent_retry(
+                || Ok(()),
+                || panic!("an uncontended connection should not interrupt agents"),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1224,21 +1226,23 @@ mod tests {
     #[test]
     fn metadata_compare_rejects_firmware_mismatches() {
         let expected = [1, 2, 3];
-        assert!(metadata_matches(
-            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
-            Some(&expected),
-            &expected,
-        )
-        .unwrap());
         assert!(
-            !metadata_matches(ManagementAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap()
+            metadata_matches(
+                SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+                Some(&expected),
+                &expected,
+            )
+            .unwrap()
         );
-        assert!(!metadata_matches(
-            ManagementAlgorithmId::Asymmetric(AlgorithmId::EccP256),
-            Some(&[4, 5, 6]),
-            &expected,
-        )
-        .unwrap());
+        assert!(!metadata_matches(SlotAlgorithmId::PinPuk, Some(&expected), &expected,).unwrap());
+        assert!(
+            !metadata_matches(
+                SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+                Some(&[4, 5, 6]),
+                &expected,
+            )
+            .unwrap()
+        );
     }
 
     fn stub(binding: StubBinding) -> Stub {

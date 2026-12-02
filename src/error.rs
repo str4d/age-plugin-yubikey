@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 
 use x509_cert::der;
-use yubikey::{piv::RetiredSlotId, Serial};
+use yubikey::{Serial, piv::RetiredSlotId};
 
 use crate::util::slot_to_ui;
 
