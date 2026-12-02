@@ -123,10 +123,7 @@ jobs:
       - name: Add target
         run: rustup target add ${{ matrix.target }}
       - name: cargo install cargo-deb
-        uses: actions-rs/cargo@v1
-        with:
-          command: install
-          args: cargo-deb
+        run: cargo install cargo-deb
 
       - name: Install build dependencies
         run: sudo apt install ${{ matrix.build_deps }}
@@ -142,16 +139,10 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.build_flags }}
 
       - name: Generate manpages
-        uses: actions-rs/cargo@v1
-        with:
-          command: run
-          args: --example generate-docs
+        run: cargo run --example generate-docs
 
       - name: cargo deb
-        uses: actions-rs/cargo@v1
-        with:
-          command: deb
-          args: --package age-plugin-yubikey --no-build --target ${{ matrix.target }}
+        run: cargo deb --package age-plugin-yubikey --no-build --target ${{ matrix.target }}
 
       - name: Upload Debian package to release
         uses: svenstaro/upload-release-action@2.9.0
