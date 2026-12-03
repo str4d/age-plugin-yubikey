@@ -23,7 +23,10 @@ jobs:
       matrix:
         name:
           - linux
+          - armv7
+          - arm64
           - windows
+          - windows-arm64
           - macos-arm64
           - macos-x86_64
 
@@ -35,10 +38,38 @@ jobs:
             archive_name: age-plugin-yubikey.tar.gz
             asset_suffix: x86_64-linux.tar.gz
 
+          - name: armv7
+            os: ubuntu-22.04-arm
+            target: armv7-unknown-linux-gnueabihf
+            build_deps: >
+              gcc-arm-linux-gnueabihf
+              libc6-dev-armhf-cross
+              libpcsclite-dev:armhf
+            cargo_config: |
+              [target.armv7-unknown-linux-gnueabihf]
+              linker = "arm-linux-gnueabihf-gcc"
+            build_flags: --target armv7-unknown-linux-gnueabihf
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: armv7-linux.tar.gz
+
+          - name: arm64
+            os: ubuntu-22.04-arm
+            build_deps: >
+              libpcsclite-dev
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: arm64-linux.tar.gz
+
           - name: windows
             os: windows-latest
             archive_name: age-plugin-yubikey.zip
             asset_suffix: x86_64-windows.zip
+
+          - name: windows-arm64
+            os: windows-2022
+            target: aarch64-pc-windows-msvc
+            build_flags: --target aarch64-pc-windows-msvc
+            archive_name: age-plugin-yubikey.zip
+            asset_suffix: arm64-windows.zip
 
           - name: macos-arm64
             os: macos-latest
@@ -64,6 +95,10 @@ jobs:
         env:
           TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
 
+      - name: Enable armhf packages
+        run: sudo dpkg --add-architecture armhf
+        if: matrix.name == 'armv7'
+
       - name: Install linux build dependencies
         run: sudo apt update && sudo apt install ${{ matrix.build_deps }}
         if: matrix.build_deps != ''
@@ -79,6 +114,9 @@ jobs:
 
       - name: cargo build
         run: cargo build --release --locked ${{ matrix.build_flags }}
+        env:
+          PKG_CONFIG_ALLOW_CROSS_armv7_unknown_linux_gnueabihf: 1
+          PKG_CONFIG_LIBDIR_armv7_unknown_linux_gnueabihf: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
 
       - name: Create archive
         run: |
@@ -125,8 +163,11 @@ jobs:
       matrix:
         os:
           - ubuntu-22.04
+          - ubuntu-22.04-arm
           - ubuntu-24.04
           - ubuntu-26.04
+          - ubuntu-26.04-arm
+          - windows-11-arm
           - windows-2022
           - windows-2025
           - macos-15
@@ -141,6 +182,12 @@ jobs:
             archive_name: age-plugin-yubikey.tar.gz
             asset_suffix: x86_64-linux.tar.gz
 
+          - os: ubuntu-22.04-arm
+            name: armv7
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: armv7-linux.tar.gz
+            pcsc_arch: ':armhf'
+
           - os: ubuntu-24.04
             name: linux
             archive_name: age-plugin-yubikey.tar.gz
@@ -150,6 +197,18 @@ jobs:
             name: linux
             archive_name: age-plugin-yubikey.tar.gz
             asset_suffix: x86_64-linux.tar.gz
+
+          - os: ubuntu-26.04-arm
+            name: linux
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: arm64-linux.tar.gz
+
+          - os: windows-11-arm
+            name: windows
+            archive_name: age-plugin-yubikey.zip
+            asset_suffix: arm64-windows.zip
+            # The released x64 client can drive the native ARM64 plugin under emulation.
+            rage_suffix: x86_64-windows.zip
 
           - os: windows-2022
             name: windows
@@ -192,9 +251,20 @@ jobs:
         with:
           name: age-plugin-yubikey-${{ matrix.asset_suffix }}
 
+      - name: Enable armhf execution
+        if: matrix.name == 'armv7'
+        run: |
+          sudo dpkg --add-architecture armhf
+          sudo apt update
+          sudo apt install -y qemu-user-static binfmt-support
+          # Jammy's arm64 package ships the interpreter but no qemu-arm registration.
+          sudo update-binfmts --install qemu-arm /usr/bin/qemu-arm-static \
+            --magic '\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00' \
+            --mask  '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+
       - name: Install PC/SC runtime
         if: runner.os == 'Linux'
-        run: sudo apt update && sudo apt-get install -y libpcsclite1
+        run: sudo apt update && sudo apt-get install -y libpcsclite1${{ matrix.pcsc_arch }}
       - name: Extract archive
         run: tar xzf ${{ matrix.archive_name }}
         if: matrix.name != 'windows'
@@ -203,6 +273,14 @@ jobs:
         run: 7z.exe x ${{ matrix.archive_name }}
         shell: bash
         if: matrix.name == 'windows'
+
+      - name: Verify Windows ARM64 architecture
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $exe = [IO.File]::ReadAllBytes("$PWD/age-plugin-yubikey/age-plugin-yubikey.exe")
+          $pe = [BitConverter]::ToInt32($exe, 0x3c)
+          if ([BitConverter]::ToUInt16($exe, $pe + 4) -ne 0xaa64) { throw 'Expected an ARM64 executable' }
 
       - name: Verify native macOS architecture
         if: runner.os == 'macOS'
@@ -235,11 +313,30 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        name: [linux]
+        name: [linux, armv7, arm64]
         include:
           - name: linux
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            build_deps: >
+              libpcsclite-dev
+
+          - name: armv7
+            os: ubuntu-22.04-arm
+            target: armv7-unknown-linux-gnueabihf
+            build_deps: >
+              gcc-arm-linux-gnueabihf
+              libc6-dev-armhf-cross
+              libpcsclite-dev
+              libpcsclite-dev:armhf
+            cargo_config: |
+              [target.armv7-unknown-linux-gnueabihf]
+              linker = "arm-linux-gnueabihf-gcc"
+              strip = { path = "arm-linux-gnueabihf-strip" }
+
+          - name: arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
             build_deps: >
               libpcsclite-dev
 
@@ -259,6 +356,10 @@ jobs:
       - name: cargo install cargo-deb
         run: cargo install cargo-deb
 
+      - name: Enable armhf packages
+        run: sudo dpkg --add-architecture armhf
+        if: matrix.name == 'armv7'
+
       - name: Install build dependencies
         run: sudo apt update && sudo apt install ${{ matrix.build_deps }}
         if: matrix.build_deps != ''
@@ -274,6 +375,9 @@ jobs:
 
       - name: cargo build
         run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          PKG_CONFIG_ALLOW_CROSS_armv7_unknown_linux_gnueabihf: 1
+          PKG_CONFIG_LIBDIR_armv7_unknown_linux_gnueabihf: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
 
       - name: Generate manpages
         run: cargo run --example generate-docs
@@ -309,8 +413,24 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
         variant: [linux]
+        include:
+          - os: ubuntu-22.04-arm
+            variant: armv7
+          - os: ubuntu-26.04-arm
+            variant: arm64
 
     steps:
+      - name: Enable armhf execution
+        if: matrix.variant == 'armv7'
+        run: |
+          sudo dpkg --add-architecture armhf
+          sudo apt update
+          sudo apt install -y qemu-user-static binfmt-support
+          # Jammy's arm64 package ships the interpreter but no qemu-arm registration.
+          sudo update-binfmts --install qemu-arm /usr/bin/qemu-arm-static \
+            --magic '\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00' \
+            --mask  '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+
       - name: Download Debian package artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
