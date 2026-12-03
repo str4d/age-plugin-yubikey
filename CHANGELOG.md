@@ -8,6 +8,7 @@ to 0.3.0 are beta releases.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
 ### Added
 - Support for the native tagged recipient types:
   - Hybrid (`age1tagpq1..`)
