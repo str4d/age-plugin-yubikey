@@ -23,9 +23,10 @@ jobs:
       matrix:
         name:
           - linux
+          - windows
           - macos-arm64
           - macos-x86_64
-          - windows
+
         include:
           - name: linux
             os: ubuntu-22.04
@@ -54,16 +55,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        id: toolchain
         with:
           toolchain: stable
-        id: toolchain
+          targets: ${{ matrix.target }}
       - run: rustup override set "$TOOLCHAIN"
         shell: bash
         env:
           TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
-      - name: Add target
-        run: rustup target add ${{ matrix.target }}
-        if: matrix.target != ''
 
       - name: Install linux build dependencies
         run: sudo apt update && sudo apt install ${{ matrix.build_deps }}
@@ -71,8 +70,11 @@ jobs:
 
       - name: Set up .cargo/config
         run: |
-          mkdir .cargo
-          echo '${{ matrix.cargo_config }}' >.cargo/config
+          mkdir -p .cargo
+          printf '%s\n' "$CARGO_CONFIG" > .cargo/config.toml
+        shell: bash
+        env:
+          CARGO_CONFIG: ${{ matrix.cargo_config }}
         if: matrix.cargo_config != ''
 
       - name: cargo build
@@ -83,16 +85,16 @@ jobs:
           mkdir -p release/age-plugin-yubikey
           mv target/${{ matrix.target }}/release/age-plugin-yubikey release/age-plugin-yubikey/
           tar czf ${{ matrix.archive_name }} -C release/ age-plugin-yubikey/
-        if: matrix.name != 'windows'
+        if: runner.os != 'Windows'
 
       - name: Create archive [Windows]
         run: |
           mkdir -p release/age-plugin-yubikey
-          mv target/release/age-plugin-yubikey.exe release/age-plugin-yubikey/
+          mv target/${{ matrix.target }}/release/age-plugin-yubikey.exe release/age-plugin-yubikey/
           cd release/
           7z.exe a ../${{ matrix.archive_name }} age-plugin-yubikey/
         shell: bash
-        if: matrix.name == 'windows'
+        if: runner.os == 'Windows'
 
       - name: Upload archive as artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -104,8 +106,10 @@ jobs:
       - name: Upload archive to release
         uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # 2.11.5
         with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: ${{ matrix.archive_name }}
           asset_name: age-plugin-yubikey-$tag-${{ matrix.asset_suffix }}
+          tag: ${{ github.ref }}
           prerelease: true
         if: github.event.inputs.test != 'true'
 
@@ -208,7 +212,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+          ASSET_SUFFIX: ${{ matrix.rage_suffix || matrix.asset_suffix }}
         run: |
           gh release download --repo str4d/rage --pattern "rage-*-$ASSET_SUFFIX" --output "rage-$ASSET_SUFFIX"
           if [[ "$ASSET_SUFFIX" == *.zip ]]; then
@@ -228,12 +232,13 @@ jobs:
     name: Debian ${{ matrix.name }}
     permissions:
       contents: write
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         name: [linux]
         include:
           - name: linux
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             build_deps: >
               libpcsclite-dev
@@ -243,15 +248,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        id: toolchain
         with:
           toolchain: stable
-        id: toolchain
+          targets: ${{ matrix.target }}
       - run: rustup override set "$TOOLCHAIN"
         shell: bash
         env:
           TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
-      - name: Add target
-        run: rustup target add ${{ matrix.target }}
       - name: cargo install cargo-deb
         run: cargo install cargo-deb
 
@@ -261,12 +265,15 @@ jobs:
 
       - name: Set up .cargo/config
         run: |
-          mkdir .cargo
-          echo '${{ matrix.cargo_config }}' >.cargo/config
+          mkdir -p .cargo
+          printf '%s\n' "$CARGO_CONFIG" > .cargo/config.toml
+        shell: bash
+        env:
+          CARGO_CONFIG: ${{ matrix.cargo_config }}
         if: matrix.cargo_config != ''
 
       - name: cargo build
-        run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.build_flags }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Generate manpages
         run: cargo run --example generate-docs
@@ -284,7 +291,9 @@ jobs:
       - name: Upload Debian package to release
         uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # 2.11.5
         with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: target/${{ matrix.target }}/debian/*.deb
+          tag: ${{ github.ref }}
           file_glob: true
           prerelease: true
         if: github.event.inputs.test != 'true'
