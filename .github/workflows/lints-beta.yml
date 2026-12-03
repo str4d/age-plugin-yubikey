@@ -22,6 +22,6 @@ jobs:
         env:
           TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
       - name: Install build dependencies
-        run: sudo apt install libpcsclite-dev
+        run: sudo apt update && sudo apt install libpcsclite-dev
       - name: Clippy (beta)
         run: cargo clippy --all-features --all-targets -- -W clippy::all

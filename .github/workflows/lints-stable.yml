@@ -14,6 +14,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Install build dependencies
-        run: sudo apt install libpcsclite-dev
+        run: sudo apt update && sudo apt install libpcsclite-dev
       - name: Run clippy
         run: cargo clippy --all-features --all-targets -- -D warnings
