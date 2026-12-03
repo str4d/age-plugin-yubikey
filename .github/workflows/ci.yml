@@ -5,9 +5,12 @@ on:
   push:
     branches: main
 
+permissions: {}
+
 jobs:
   test-msrv:
     name: Test MSRV on ${{ matrix.name }}
+    permissions: {}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -25,14 +28,21 @@ jobs:
             os: macos-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install build dependencies
-        run: sudo apt install ${{ matrix.build_deps }}
+        run: sudo apt update && sudo apt install ${{ matrix.build_deps }}
         if: matrix.build_deps != ''
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
         id: stable-toolchain
       - name: Install test dependencies using latest stable Rust
-        run: cargo +${{steps.stable-toolchain.outputs.name}} install rage
+        env:
+          TOOLCHAIN: ${{ steps.stable-toolchain.outputs.name }}
+        shell: bash
+        run: cargo "+$TOOLCHAIN" install rage
       - name: Run tests
         run: cargo test
       - name: Verify working directory is clean
@@ -40,6 +50,7 @@ jobs:
 
   test-latest:
     name: Test latest stable on ${{ matrix.name }}
+    permissions: {}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -57,14 +68,20 @@ jobs:
             os: macos-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install build dependencies
-        run: sudo apt install ${{ matrix.build_deps }}
+        run: sudo apt update && sudo apt install ${{ matrix.build_deps }}
         if: matrix.build_deps != ''
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
         id: toolchain
-      - run: rustup override set ${{steps.toolchain.outputs.name}}
+      - run: rustup override set "$TOOLCHAIN"
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
       - name: Install test dependencies
         run: cargo install rage
       - name: Remove lockfile to build with latest dependencies
@@ -76,13 +93,16 @@ jobs:
 
   codecov:
     name: Code coverage
+    permissions: {}
     runs-on: ubuntu-latest
     container:
       image: xd009642/tarpaulin:develop-nightly
       options: --security-opt seccomp=unconfined
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: apt update && apt install -y libpcsclite-dev
       - name: Generate coverage report
@@ -92,18 +112,21 @@ jobs:
           --timeout 180
           --out xml
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4.5.0
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           fail_ci_if_error: true
           token: ${{ secrets.CODECOV_TOKEN }}
 
   doc-links:
     name: Intra-doc links
+    permissions: {}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install build dependencies
-        run: sudo apt install libpcsclite-dev
+        run: sudo apt update && sudo apt install libpcsclite-dev
       - run: cargo fetch
       # Requires #![deny(rustdoc::broken_intra_doc_links)] in crates.
       - name: Check intra-doc links
@@ -111,8 +134,11 @@ jobs:
 
   fmt:
     name: Rustfmt
+    permissions: {}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check formatting
         run: cargo fmt -- --check

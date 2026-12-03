@@ -11,142 +11,460 @@ on:
         required: true
         default: 'true'
 
+permissions: {}
+
 jobs:
   build:
     name: Publish for ${{ matrix.name }}
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         name:
           - linux
+          - armv7
+          - arm64
+          - windows
+          - windows-arm64
           - macos-arm64
           - macos-x86_64
-          - windows
+
         include:
           - name: linux
-            os: ubuntu-20.04
+            os: ubuntu-22.04
             build_deps: >
               libpcsclite-dev
             archive_name: age-plugin-yubikey.tar.gz
             asset_suffix: x86_64-linux.tar.gz
+
+          - name: armv7
+            os: ubuntu-22.04-arm
+            target: armv7-unknown-linux-gnueabihf
+            build_deps: >
+              gcc-arm-linux-gnueabihf
+              libc6-dev-armhf-cross
+              libpcsclite-dev:armhf
+            cargo_config: |
+              [target.armv7-unknown-linux-gnueabihf]
+              linker = "arm-linux-gnueabihf-gcc"
+            build_flags: --target armv7-unknown-linux-gnueabihf
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: armv7-linux.tar.gz
+
+          - name: arm64
+            os: ubuntu-22.04-arm
+            build_deps: >
+              libpcsclite-dev
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: arm64-linux.tar.gz
 
           - name: windows
             os: windows-latest
             archive_name: age-plugin-yubikey.zip
             asset_suffix: x86_64-windows.zip
 
+          - name: windows-arm64
+            os: windows-2022
+            target: aarch64-pc-windows-msvc
+            build_flags: --target aarch64-pc-windows-msvc
+            archive_name: age-plugin-yubikey.zip
+            asset_suffix: arm64-windows.zip
+
           - name: macos-arm64
             os: macos-latest
-            target: aarch64-apple-darwin
-            build_flags: --target aarch64-apple-darwin
             archive_name: age-plugin-yubikey.tar.gz
             asset_suffix: arm64-darwin.tar.gz
 
           - name: macos-x86_64
-            os: macos-latest
+            os: macos-15-intel
             archive_name: age-plugin-yubikey.tar.gz
             asset_suffix: x86_64-darwin.tar.gz
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         id: toolchain
-      - run: rustup override set ${{steps.toolchain.outputs.name}}
-      - name: Add target
-        run: rustup target add ${{ matrix.target }}
-        if: matrix.target != ''
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: rustup override set "$TOOLCHAIN"
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
+
+      - name: Enable armhf packages
+        run: sudo dpkg --add-architecture armhf
+        if: matrix.name == 'armv7'
 
       - name: Install linux build dependencies
-        run: sudo apt install ${{ matrix.build_deps }}
+        run: sudo apt update && sudo apt install ${{ matrix.build_deps }}
         if: matrix.build_deps != ''
 
       - name: Set up .cargo/config
         run: |
-          mkdir .cargo
-          echo '${{ matrix.cargo_config }}' >.cargo/config
+          mkdir -p .cargo
+          printf '%s\n' "$CARGO_CONFIG" > .cargo/config.toml
+        shell: bash
+        env:
+          CARGO_CONFIG: ${{ matrix.cargo_config }}
         if: matrix.cargo_config != ''
 
       - name: cargo build
         run: cargo build --release --locked ${{ matrix.build_flags }}
+        env:
+          PKG_CONFIG_ALLOW_CROSS_armv7_unknown_linux_gnueabihf: 1
+          PKG_CONFIG_LIBDIR_armv7_unknown_linux_gnueabihf: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
 
       - name: Create archive
         run: |
           mkdir -p release/age-plugin-yubikey
           mv target/${{ matrix.target }}/release/age-plugin-yubikey release/age-plugin-yubikey/
           tar czf ${{ matrix.archive_name }} -C release/ age-plugin-yubikey/
-        if: matrix.name != 'windows'
+        if: runner.os != 'Windows'
 
       - name: Create archive [Windows]
         run: |
           mkdir -p release/age-plugin-yubikey
-          mv target/release/age-plugin-yubikey.exe release/age-plugin-yubikey/
+          mv target/${{ matrix.target }}/release/age-plugin-yubikey.exe release/age-plugin-yubikey/
           cd release/
           7z.exe a ../${{ matrix.archive_name }} age-plugin-yubikey/
         shell: bash
-        if: matrix.name == 'windows'
+        if: runner.os == 'Windows'
+
+      - name: Generate artifact attestation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ matrix.archive_name }}
+
+      - name: Upload archive as artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: age-plugin-yubikey-${{ matrix.asset_suffix }}
+          path: ${{ matrix.archive_name }}
+        if: github.event.inputs.test == 'true'
 
       - name: Upload archive to release
-        uses: svenstaro/upload-release-action@2.9.0
+        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # 2.11.5
         with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: ${{ matrix.archive_name }}
           asset_name: age-plugin-yubikey-$tag-${{ matrix.asset_suffix }}
+          tag: ${{ github.ref }}
           prerelease: true
         if: github.event.inputs.test != 'true'
 
-  deb:
-    name: Debian ${{ matrix.name }}
-    runs-on: ubuntu-20.04
+  test:
+    name: Test age-plugin-yubikey-${{ matrix.asset_suffix }} on ${{ matrix.os }}
+    needs: build
+    if: github.event.inputs.test == 'true'
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+
     strategy:
       matrix:
-        name: [linux]
+        os:
+          - ubuntu-22.04
+          - ubuntu-22.04-arm
+          - ubuntu-24.04
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+          - windows-11-arm
+          - windows-2022
+          - windows-2025
+          - macos-15
+          - macos-15-intel
+          - macos-26
+          - macos-26-intel
+          - xcode-27
+
+        include:
+          - os: ubuntu-22.04
+            name: linux
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: x86_64-linux.tar.gz
+
+          - os: ubuntu-22.04-arm
+            name: armv7
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: armv7-linux.tar.gz
+            pcsc_arch: ':armhf'
+
+          - os: ubuntu-24.04
+            name: linux
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: x86_64-linux.tar.gz
+
+          - os: ubuntu-26.04
+            name: linux
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: x86_64-linux.tar.gz
+
+          - os: ubuntu-26.04-arm
+            name: linux
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: arm64-linux.tar.gz
+
+          - os: windows-11-arm
+            name: windows
+            archive_name: age-plugin-yubikey.zip
+            asset_suffix: arm64-windows.zip
+            # The released x64 client can drive the native ARM64 plugin under emulation.
+            rage_suffix: x86_64-windows.zip
+
+          - os: windows-2022
+            name: windows
+            archive_name: age-plugin-yubikey.zip
+            asset_suffix: x86_64-windows.zip
+
+          - os: windows-2025
+            name: windows
+            archive_name: age-plugin-yubikey.zip
+            asset_suffix: x86_64-windows.zip
+
+          - os: macos-15
+            name: macos
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: arm64-darwin.tar.gz
+
+          - os: macos-15-intel
+            name: macos
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: x86_64-darwin.tar.gz
+
+          - os: macos-26
+            name: macos
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: arm64-darwin.tar.gz
+
+          - os: macos-26-intel
+            name: macos
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: x86_64-darwin.tar.gz
+
+          - os: xcode-27
+            name: macos
+            archive_name: age-plugin-yubikey.tar.gz
+            asset_suffix: arm64-darwin.tar.gz
+
+    steps:
+      - name: Download archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: age-plugin-yubikey-${{ matrix.asset_suffix }}
+
+      - name: Enable armhf execution
+        if: matrix.name == 'armv7'
+        run: |
+          sudo dpkg --add-architecture armhf
+          sudo apt update
+          sudo apt install -y qemu-user-static binfmt-support
+          # Jammy's arm64 package ships the interpreter but no qemu-arm registration.
+          sudo update-binfmts --install qemu-arm /usr/bin/qemu-arm-static \
+            --magic '\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00' \
+            --mask  '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+
+      - name: Install PC/SC runtime
+        if: runner.os == 'Linux'
+        run: sudo apt update && sudo apt-get install -y libpcsclite1${{ matrix.pcsc_arch }}
+      - name: Extract archive
+        run: tar xzf ${{ matrix.archive_name }}
+        if: matrix.name != 'windows'
+
+      - name: Extract archive [Windows]
+        run: 7z.exe x ${{ matrix.archive_name }}
+        shell: bash
+        if: matrix.name == 'windows'
+
+      - name: Verify Windows ARM64 architecture
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $exe = [IO.File]::ReadAllBytes("$PWD/age-plugin-yubikey/age-plugin-yubikey.exe")
+          $pe = [BitConverter]::ToInt32($exe, 0x3c)
+          if ([BitConverter]::ToUInt16($exe, $pe + 4) -ne 0xaa64) { throw 'Expected an ARM64 executable' }
+
+      - name: Verify native macOS architecture
+        if: runner.os == 'macOS'
+        run: lipo ./age-plugin-yubikey/age-plugin-yubikey -verify_arch "$(uname -m)"
+
+      - name: Install rage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_SUFFIX: ${{ matrix.rage_suffix || matrix.asset_suffix }}
+        run: |
+          gh release download --repo str4d/rage --pattern "rage-*-$ASSET_SUFFIX" --output "rage-$ASSET_SUFFIX"
+          if [[ "$ASSET_SUFFIX" == *.zip ]]; then
+            7z.exe x "rage-$ASSET_SUFFIX"
+          else
+            tar xzf "rage-$ASSET_SUFFIX"
+          fi
+
+      - name: Test encryption
+        shell: bash
+        run: |
+          echo "Hello World!" > test.txt
+          PATH="$PWD/age-plugin-yubikey:$PATH" ./rage/rage -e -r age1yubikey1q2w7u3vpya839jxxuq8g0sedh3d740d4xvn639sqhr95ejj8vu3hyfumptt -o test.txt.age test.txt
+          grep -aq '^-> piv-p256 ' test.txt.age
+
+  deb:
+    name: Debian ${{ matrix.name }}
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        name: [linux, armv7, arm64]
         include:
           - name: linux
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             build_deps: >
               libpcsclite-dev
 
+          - name: armv7
+            os: ubuntu-22.04-arm
+            target: armv7-unknown-linux-gnueabihf
+            build_deps: >
+              gcc-arm-linux-gnueabihf
+              libc6-dev-armhf-cross
+              libpcsclite-dev
+              libpcsclite-dev:armhf
+            cargo_config: |
+              [target.armv7-unknown-linux-gnueabihf]
+              linker = "arm-linux-gnueabihf-gcc"
+              strip = { path = "arm-linux-gnueabihf-strip" }
+
+          - name: arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            build_deps: >
+              libpcsclite-dev
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        id: toolchain
-      - run: rustup override set ${{steps.toolchain.outputs.name}}
-      - name: Add target
-        run: rustup target add ${{ matrix.target }}
-      - name: cargo install cargo-deb
-        uses: actions-rs/cargo@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          command: install
-          args: cargo-deb
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        id: toolchain
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: rustup override set "$TOOLCHAIN"
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
+      - name: cargo install cargo-deb
+        run: cargo install cargo-deb
+
+      - name: Enable armhf packages
+        run: sudo dpkg --add-architecture armhf
+        if: matrix.name == 'armv7'
 
       - name: Install build dependencies
-        run: sudo apt install ${{ matrix.build_deps }}
+        run: sudo apt update && sudo apt install ${{ matrix.build_deps }}
         if: matrix.build_deps != ''
 
       - name: Set up .cargo/config
         run: |
-          mkdir .cargo
-          echo '${{ matrix.cargo_config }}' >.cargo/config
+          mkdir -p .cargo
+          printf '%s\n' "$CARGO_CONFIG" > .cargo/config.toml
+        shell: bash
+        env:
+          CARGO_CONFIG: ${{ matrix.cargo_config }}
         if: matrix.cargo_config != ''
 
       - name: cargo build
-        run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.build_flags }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          PKG_CONFIG_ALLOW_CROSS_armv7_unknown_linux_gnueabihf: 1
+          PKG_CONFIG_LIBDIR_armv7_unknown_linux_gnueabihf: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
 
       - name: Generate manpages
-        uses: actions-rs/cargo@v1
-        with:
-          command: run
-          args: --example generate-docs
+        run: cargo run --example generate-docs
 
       - name: cargo deb
-        uses: actions-rs/cargo@v1
+        run: cargo deb --package age-plugin-yubikey --no-build --target ${{ matrix.target }}
+
+      - name: Generate artifact attestation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          command: deb
-          args: --package age-plugin-yubikey --no-build --target ${{ matrix.target }}
+          subject-path: target/${{ matrix.target }}/debian/*.deb
+
+      - name: Upload Debian package as artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: age-plugin-yubikey-${{ matrix.name }}.deb
+          path: target/${{ matrix.target }}/debian/*.deb
+        if: github.event.inputs.test == 'true'
 
       - name: Upload Debian package to release
-        uses: svenstaro/upload-release-action@2.9.0
+        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # 2.11.5
         with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: target/${{ matrix.target }}/debian/*.deb
+          tag: ${{ github.ref }}
           file_glob: true
           prerelease: true
         if: github.event.inputs.test != 'true'
+
+  test-deb:
+    name: Test age-plugin-yubikey-${{ matrix.variant }}.deb on ${{ matrix.os }}
+    needs: deb
+    if: github.event.inputs.test == 'true'
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+        variant: [linux]
+        include:
+          - os: ubuntu-22.04-arm
+            variant: armv7
+          - os: ubuntu-26.04-arm
+            variant: arm64
+
+    steps:
+      - name: Enable armhf execution
+        if: matrix.variant == 'armv7'
+        run: |
+          sudo dpkg --add-architecture armhf
+          sudo apt update
+          sudo apt install -y qemu-user-static binfmt-support
+          # Jammy's arm64 package ships the interpreter but no qemu-arm registration.
+          sudo update-binfmts --install qemu-arm /usr/bin/qemu-arm-static \
+            --magic '\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00' \
+            --mask  '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+
+      - name: Download Debian package artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: age-plugin-yubikey-${{ matrix.variant }}.deb
+      - name: Install Debian package
+        run: sudo apt update && sudo apt install -y ./age-plugin-yubikey*.deb
+      - name: Check installed README and manpage
+        run: |
+          gzip -t /usr/share/man/man1/age-plugin-yubikey.1.gz
+          test -s /usr/share/doc/age-plugin-yubikey/README.md
+
+      - name: Install rage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          arch=$(dpkg --print-architecture)
+          gh release download --repo str4d/rage --pattern "rage_*_${arch}.deb" --output rage.deb
+          sudo apt update && sudo apt install -y ./rage.deb
+      - name: Test encryption
+        run: |
+          echo "Hello World!" > test.txt
+          rage -e -r age1yubikey1q2w7u3vpya839jxxuq8g0sedh3d740d4xvn639sqhr95ejj8vu3hyfumptt -o test.txt.age test.txt
+          grep -aq '^-> piv-p256 ' test.txt.age
