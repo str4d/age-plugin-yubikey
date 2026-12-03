@@ -12,10 +12,11 @@ python3 -m venv .venv && .venv/bin/pip install pexpect bech32 'cryptography>=50'
 
 Use your test token's decimal serial and an available retired slot (1–20).
 Connect only that token and close other provisioning tools. The token must have
-a non-default PIV PIN and a PIN-protected TDES management key. The runner asks
-for the PIN once (or reads `YUBIKEY_TEST_PIN`) and handles the CLI, wizard, and
-plugin prompts. **Touch the YubiKey when it blinks.** The runner does not reset
-the token or change credentials. **Hybrid provisioning may initialize the shared
+a non-default PIV PIN and a non-default, PIN-protected management key (TDES,
+AES-128, AES-192, or AES-256). The runner asks for the PIN once (or reads
+`YUBIKEY_TEST_PIN`) and handles the CLI, wizard, and plugin prompts.
+**Touch the YubiKey when it blinks.** The runner does not reset the token or
+change credentials. **Hybrid provisioning may initialize the shared
 sealing key in the PIN-protected Cardholder Iris Images object.** This key
 remains on the token after cleanup; do not run another provisioner concurrently.
 Only use a binary you trust with the test token and its PIN.
