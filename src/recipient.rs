@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     PLUGIN_NAME,
-    native::{mlkem768p256tag, p256tag},
+    native::{mlkem768p256tag, mlkem1024p384tag, p256tag},
     piv_p256,
     util::Metadata,
 };
@@ -17,6 +17,7 @@ pub(crate) enum Recipient {
     PivP256(piv_p256::Recipient),
     P256Tag(p256tag::Recipient),
     MlKem768P256Tag(Box<mlkem768p256tag::Recipient>),
+    MlKem1024P384Tag(Box<mlkem1024p384tag::Recipient>),
 }
 
 impl fmt::Display for Recipient {
@@ -25,11 +26,33 @@ impl fmt::Display for Recipient {
             Recipient::PivP256(recipient) => recipient.fmt(f),
             Recipient::P256Tag(recipient) => recipient.fmt(f),
             Recipient::MlKem768P256Tag(recipient) => recipient.fmt(f),
+            Recipient::MlKem1024P384Tag(recipient) => recipient.fmt(f),
         }
     }
 }
 
 impl Recipient {
+    pub(crate) fn is_hybrid(&self) -> bool {
+        matches!(self, Self::MlKem768P256Tag(_) | Self::MlKem1024P384Tag(_))
+    }
+
+    pub(crate) fn algorithm(&self) -> yubikey::piv::AlgorithmId {
+        match self {
+            Self::MlKem1024P384Tag(_) => yubikey::piv::AlgorithmId::EccP384,
+            _ => yubikey::piv::AlgorithmId::EccP256,
+        }
+    }
+
+    pub(crate) fn binding_spki(
+        &self,
+        spki: x509_cert::spki::SubjectPublicKeyInfoRef<'_>,
+    ) -> Result<Vec<u8>, crate::error::Error> {
+        match self {
+            Self::MlKem1024P384Tag(_) => mlkem1024p384tag::storage::p384_spki(spki),
+            _ => mlkem768p256tag::storage::p256_spki(spki),
+        }
+    }
+
     /// Attempts to parse a supported YubiKey recipient.
     pub(crate) fn from_bytes(plugin_name: &str, bytes: &[u8]) -> Option<Self> {
         match plugin_name {
@@ -38,6 +61,9 @@ impl Recipient {
             mlkem768p256tag::PLUGIN_NAME => mlkem768p256tag::Recipient::from_bytes(bytes)
                 .map(Box::new)
                 .map(Self::MlKem768P256Tag),
+            mlkem1024p384tag::PLUGIN_NAME => mlkem1024p384tag::Recipient::from_bytes(bytes)
+                .map(Box::new)
+                .map(Self::MlKem1024P384Tag),
             _ => None,
         }
     }
@@ -63,6 +89,7 @@ impl Recipient {
             Recipient::PivP256(recipient) => recipient.tag(),
             Recipient::P256Tag(recipient) => recipient.static_tag(),
             Recipient::MlKem768P256Tag(recipient) => recipient.static_tag(),
+            Recipient::MlKem1024P384Tag(recipient) => recipient.static_tag(),
         }
     }
 
@@ -71,6 +98,7 @@ impl Recipient {
             Recipient::PivP256(recipient) => recipient.wrap_file_key(file_key).into(),
             Recipient::P256Tag(recipient) => recipient.wrap_file_key(file_key).into(),
             Recipient::MlKem768P256Tag(recipient) => recipient.wrap_file_key(file_key).into(),
+            Recipient::MlKem1024P384Tag(recipient) => recipient.wrap_file_key(file_key).into(),
         }
     }
 }

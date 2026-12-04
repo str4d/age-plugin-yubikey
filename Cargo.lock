@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "age-plugin-yubikey"
-version = "0.6.0"
+version = "0.6.0-p384.1"
 dependencies = [
  "aes-gcm",
  "age-core",
@@ -102,6 +102,7 @@ dependencies = [
  "man",
  "ml-kem",
  "p256",
+ "p384",
  "pcsc",
  "rand",
  "rust-embed",

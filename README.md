@@ -4,6 +4,14 @@
 like [`age`](https://age-encryption.org) and [`rage`](https://str4d.xyz/rage),
 which enables files to be encrypted to age identities stored on YubiKeys.
 
+## Experimental P-384 + ML-KEM-1024 fork
+
+This checkout adds `--type tagpq384` in version `0.6.0-p384.1`. It uses a
+separate plugin recipient format and executable alias, `age-plugin-yubikeypq384`.
+It does not change the default `tagpq` type or require changes to the age client.
+See [build instructions, format details, and validation status](docs/P384-MLKEM1024.md).
+The upstream packages and downloads below do **not** contain this extension.
+
 ## Installation
 
 | Environment | CLI command |
@@ -236,4 +244,3 @@ Unless you explicitly state otherwise, any contribution intentionally
 submitted for inclusion in the work by you, as defined in the Apache-2.0
 license, shall be dual licensed as above, without any additional terms or
 conditions.
-

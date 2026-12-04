@@ -9,7 +9,7 @@ use std::io;
 
 use crate::{
     PLUGIN_NAME, Recipient, fl, key,
-    native::{mlkem768p256tag, p256tag},
+    native::{mlkem768p256tag, mlkem1024p384tag, p256tag},
     piv_p256,
 };
 
@@ -62,11 +62,13 @@ impl RecipientPluginV1 for RecipientPlugin {
         plugin_name: &str,
         bytes: &[u8],
     ) -> Result<(), recipient::Error> {
-        if let Some(stub) = if plugin_name == PLUGIN_NAME {
-            key::Stub::from_bytes(bytes, index)
-        } else {
-            None
-        } {
+        if let Some(stub) =
+            if plugin_name == PLUGIN_NAME || plugin_name == mlkem1024p384tag::PLUGIN_NAME {
+                key::Stub::from_bytes(bytes, index).filter(|s| s.accepts_plugin_name(plugin_name))
+            } else {
+                None
+            }
+        {
             self.yubikeys.push(stub);
             Ok(())
         } else {
@@ -84,7 +86,7 @@ impl RecipientPluginV1 for RecipientPlugin {
         let mut families = self
             .recipients
             .iter()
-            .map(|recipient| matches!(recipient, Recipient::MlKem768P256Tag(_)))
+            .map(|recipient| recipient.is_hybrid())
             .chain(
                 self.yubikeys
                     .iter()
@@ -136,13 +138,11 @@ impl RecipientPluginV1 for RecipientPlugin {
         // If any errors occurred while fetching recipients from YubiKeys, don't encrypt
         // the file to any of the other recipients. If label negotiation classified a stub
         // as unknown, refuse rather than emit an unlabelled PQ stanza.
-        let all_recipients_match =
-            self.recipients
-                .iter()
-                .chain(yk_recipients.iter())
-                .all(|recipient| {
-                    matches!(recipient, Recipient::MlKem768P256Tag(_)) == self.advertised_pq
-                });
+        let all_recipients_match = self
+            .recipients
+            .iter()
+            .chain(yk_recipients.iter())
+            .all(|recipient| recipient.is_hybrid() == self.advertised_pq);
         Ok(if !yk_errors.is_empty() {
             Err(yk_errors)
         } else if !all_recipients_match {
@@ -176,11 +176,13 @@ impl IdentityPluginV1 for IdentityPlugin {
         plugin_name: &str,
         bytes: &[u8],
     ) -> Result<(), identity::Error> {
-        if let Some(stub) = if plugin_name == PLUGIN_NAME {
-            key::Stub::from_bytes(bytes, index)
-        } else {
-            None
-        } {
+        if let Some(stub) =
+            if plugin_name == PLUGIN_NAME || plugin_name == mlkem1024p384tag::PLUGIN_NAME {
+                key::Stub::from_bytes(bytes, index).filter(|s| s.accepts_plugin_name(plugin_name))
+            } else {
+                None
+            }
+        {
             self.yubikeys.push(stub);
             Ok(())
         } else {
@@ -319,6 +321,7 @@ pub(crate) enum SupportedStanza {
     PivP256(piv_p256::RecipientLine),
     P256Tag(p256tag::RecipientLine),
     MlKem768P256Tag(mlkem768p256tag::RecipientLine),
+    MlKem1024P384Tag(mlkem1024p384tag::RecipientLine),
 }
 
 impl SupportedStanza {
@@ -327,6 +330,10 @@ impl SupportedStanza {
             .map(|res| res.map(Self::PivP256))
             .or_else(|| {
                 p256tag::RecipientLine::from_stanza(&stanza).map(|res| res.map(Self::P256Tag))
+            })
+            .or_else(|| {
+                mlkem1024p384tag::RecipientLine::from_stanza(&stanza)
+                    .map(|res| res.map(Self::MlKem1024P384Tag))
             })
             .or_else(|| {
                 mlkem768p256tag::RecipientLine::from_stanza(stanza)
@@ -342,6 +349,7 @@ impl SupportedStanza {
             }
             SupportedStanza::P256Tag(line) => line.matches_stub(stub),
             SupportedStanza::MlKem768P256Tag(line) => line.matches_stub(stub),
+            SupportedStanza::MlKem1024P384Tag(line) => line.matches_stub(stub),
         }
     }
 
@@ -350,6 +358,7 @@ impl SupportedStanza {
             SupportedStanza::PivP256(line) => line.unwrap_file_key(conn),
             SupportedStanza::P256Tag(line) => line.unwrap_file_key(conn),
             SupportedStanza::MlKem768P256Tag(line) => line.unwrap_file_key(conn),
+            SupportedStanza::MlKem1024P384Tag(line) => line.unwrap_file_key(conn),
         }
     }
 }

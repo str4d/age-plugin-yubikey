@@ -80,6 +80,36 @@ fn public_hybrid_extension_is_parsed_without_private_key_material() {
 }
 
 #[test]
+fn p384_generation_and_certificate_routing_preserve_algorithm_and_policy() {
+    use crate::{builder::{IdentityType, PendingIdentity}, native::mlkem1024p384tag, Recipient};
+    let kind: IdentityType = "tagpq384".parse().unwrap();
+    assert_eq!(kind.to_string(), "tagpq384");
+    assert_eq!(kind.algorithm(), yubikey::piv::AlgorithmId::EccP384);
+    let public = p384::SecretKey::from_slice(&[1;48]).unwrap().public_key().to_public_key_der().unwrap();
+    let spki = SubjectPublicKeyInfoOwned::from_der(public.as_bytes()).unwrap();
+    let (pending, recipient) = kind.recipient(spki.owned_to_ref()).unwrap();
+    let Recipient::MlKem1024P384Tag(ref hybrid) = recipient else { panic!("wrong recipient family") };
+    let PendingIdentity::TagPq384 { ref dk_seed } = pending else { panic!("wrong seed family") };
+    let public_der = mlkem1024p384tag::storage::public_key_der(hybrid);
+    let public_spki = x509_cert::spki::SubjectPublicKeyInfoRef::from_der(&public_der).unwrap();
+    assert_eq!(public_spki.algorithm.oid.to_string(), "2.16.840.1.101.3.4.4.3");
+    use ml_kem::kem::KeyExport;
+    assert_eq!(public_spki.subject_public_key.as_bytes().unwrap(), mlkem1024p384tag::expand_pq_key(dk_seed).1.to_bytes().as_slice());
+    let extension = pending.extension(&recipient).unwrap();
+    let name = subject("P384 test").unwrap();
+    let policy = UsagePolicies { pin: PinPolicy::Always, touch: TouchPolicy::Always }.to_extension(&name,&[]).unwrap();
+    let cert = certificate_with(name.clone(),spki.clone(),vec![extension.clone(),policy]);
+    assert!(matches!(identify_recipient(&cert),Some(Recipient::MlKem1024P384Tag(r)) if r == *hybrid));
+    assert!(mlkem768p256tag::Recipient::from_certificate(&cert).is_none());
+    // Neither a wrong curve, noncritical extension, nor duplicate extension may
+    // downgrade the identity to a classical recipient or the other hybrid suite.
+    assert!(identify_recipient(&certificate(vec![extension.clone()])).is_none());
+    let mut noncritical=extension.clone(); noncritical.critical=false;
+    assert!(identify_recipient(&certificate_with(name.clone(),spki.clone(),vec![noncritical])).is_none());
+    assert!(identify_recipient(&certificate_with(name,spki,vec![extension.clone(),extension])).is_none());
+}
+
+#[test]
 fn noncritical_hybrid_extension_is_rejected_without_p256_fallback() {
     let recipient = public_hybrid_recipient();
     let cert = certificate(vec![hybrid_extension(&recipient, false)]);

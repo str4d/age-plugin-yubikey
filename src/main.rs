@@ -139,7 +139,7 @@ struct PluginOptions {
     touch_policy: Option<String>,
 
     #[options(
-        help = "Type of identity to generate. One of [tag, tagpq]. Defaults to 'tagpq'.",
+        help = "Type of identity to generate. One of [tag, tagpq, tagpq384]. Defaults to 'tagpq'.",
         short = "t",
         long = "type",
         meta = "TYPE"
@@ -537,7 +537,11 @@ fn main() -> Result<(), Error> {
                     return Ok(());
                 }
             } else {
-                let types = [IdentityType::Tag, IdentityType::TagPq];
+                let types = [
+                    IdentityType::Tag,
+                    IdentityType::TagPq,
+                    IdentityType::TagPq384,
+                ];
 
                 let identity_type = match Select::new()
                     .with_prompt(fl!("cli-setup-select-identity-type"))

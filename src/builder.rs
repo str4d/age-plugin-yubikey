@@ -20,7 +20,7 @@ use crate::{
     error::Error,
     fl,
     key::{self, Stub},
-    native::{mlkem768p256tag, p256tag},
+    native::{mlkem768p256tag, mlkem1024p384tag, p256tag},
     piv_data::SlotOccupancy,
     util::{Metadata, UsagePolicies},
 };
@@ -179,6 +179,18 @@ impl IdentityBuilder {
                 policies.pin,
             )?;
         }
+
+        if let PendingIdentity::TagPq384 { dk_seed } = &pending_identity {
+            // manage() authenticated the PIN and management key. Publish the
+            // certificate only after the private component has been stored.
+            mlkem1024p384tag::storage::store_private_key(
+                yubikey,
+                SlotId::Retired(slot),
+                generated.owned_to_ref(),
+                dk_seed,
+                policies.pin,
+            )?;
+        }
         let stub = Stub::new(yubikey.serial(), slot, &recipient);
 
         eprintln!();
@@ -202,7 +214,7 @@ impl IdentityBuilder {
                 .interact()?;
             yubikey.verify_pin(pin.as_bytes())?;
         }
-        if policies.touch == TouchPolicy::Never || identity_type == IdentityType::TagPq {
+        if policies.touch == TouchPolicy::Never || identity_type != IdentityType::Tag {
             // No need to touch YubiKey
         } else {
             eprintln!("{}", fl!("builder-touch-yk"));
@@ -211,7 +223,7 @@ impl IdentityBuilder {
         let pq_extension = pending_identity.extension(&recipient);
         let subject = certificate_subject(&name).map_err(Error::Build)?;
         let validity = Validity::infinity().map_err(Error::Build)?;
-        let cert = if identity_type == IdentityType::TagPq {
+        let cert = if identity_type != IdentityType::Tag {
             use x509_cert::ext::ToExtension;
             let mut extensions = vec![policies.to_extension(&subject, &[]).map_err(Error::Build)?];
             extensions.extend(pq_extension);
@@ -250,6 +262,7 @@ impl IdentityBuilder {
 pub(crate) enum IdentityType {
     Tag,
     TagPq,
+    TagPq384,
 }
 
 impl FromStr for IdentityType {
@@ -259,6 +272,7 @@ impl FromStr for IdentityType {
         match s {
             "tag" => Ok(Self::Tag),
             "tagpq" => Ok(Self::TagPq),
+            "tagpq384" => Ok(Self::TagPq384),
             _ => Err(Error::InvalidIdentityType(s.into())),
         }
     }
@@ -269,6 +283,7 @@ impl fmt::Display for IdentityType {
         match self {
             IdentityType::Tag => write!(f, "tag"),
             IdentityType::TagPq => write!(f, "tagpq"),
+            IdentityType::TagPq384 => write!(f, "tagpq384"),
         }
     }
 }
@@ -276,7 +291,8 @@ impl fmt::Display for IdentityType {
 impl IdentityType {
     fn algorithm(self) -> AlgorithmId {
         match self {
-            Self::Tag | Self::TagPq { .. } => AlgorithmId::EccP256,
+            Self::Tag | Self::TagPq => AlgorithmId::EccP256,
+            Self::TagPq384 => AlgorithmId::EccP384,
         }
     }
 
@@ -308,6 +324,22 @@ impl IdentityType {
                     )),
                 ))
             }
+            Self::TagPq384 => {
+                // Generate the PQ half of the identity.
+                let mut dk_seed = Zeroizing::new([0; 64]);
+                SysRng
+                    .try_fill_bytes(&mut dk_seed[..])
+                    .map_err(|error| Error::Io(io::Error::other(error)))?;
+                let (_, ek_pq) = mlkem1024p384tag::expand_pq_key(&dk_seed);
+
+                Ok((
+                    PendingIdentity::TagPq384 { dk_seed },
+                    Recipient::MlKem1024P384Tag(Box::new(
+                        mlkem1024p384tag::Recipient::from_spki(spki, ek_pq)
+                            .expect("YubiKey generates a valid pubkey"),
+                    )),
+                ))
+            }
         }
     }
 }
@@ -315,6 +347,7 @@ impl IdentityType {
 enum PendingIdentity {
     Tag,
     TagPq { dk_seed: Zeroizing<[u8; 64]> },
+    TagPq384 { dk_seed: Zeroizing<[u8; 64]> },
 }
 
 impl PendingIdentity {
@@ -327,6 +360,17 @@ impl PendingIdentity {
                     critical: true,
                     extn_value: x509_cert::der::asn1::OctetString::new(
                         mlkem768p256tag::storage::public_key_der(recipient),
+                    )
+                    .expect("fixed-size public key"),
+                })
+            }
+
+            (Self::TagPq384 { .. }, Recipient::MlKem1024P384Tag(recipient)) => {
+                Some(x509_cert::ext::Extension {
+                    extn_id: mlkem1024p384tag::storage::PUBLIC_KEY_EXTENSION_OID,
+                    critical: true,
+                    extn_value: x509_cert::der::asn1::OctetString::new(
+                        mlkem1024p384tag::storage::public_key_der(recipient),
                     )
                     .expect("fixed-size public key"),
                 })
