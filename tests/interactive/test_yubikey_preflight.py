@@ -52,6 +52,24 @@ class WriteGates(unittest.TestCase):
         with patch('yubikey_provision.ykman', side_effect=[result(stdout=b'invalid'), result(1)]):
             self.assertIsNone(first_free_slot('123', [2], 5, OLD))
 
+    def test_supported_protected_management_keys(self):
+        info = (b'PIV version: 5.7.0\nPIN tries remaining: 3/3\nManagement key algorithm: %s\n'
+                b'Management key is stored on the YubiKey, protected by PIN.\n')
+        for algorithm in (b'TDES', b'AES128', b'AES192', b'AES256'):
+            with self.subTest(algorithm=algorithm), patch('yubikey_provision.ykman', side_effect=[
+                result(stdout=b'123'), result(stdout=info % algorithm),
+            ]):
+                self.assertEqual(preflight_device('123', 5), NEW)
+
+        protected = info % b'AES192'
+        for invalid in (info % b'AES512', protected.split(b'Management key is stored')[0],
+                        protected + b'WARNING: Using default Management key!',
+                        protected + b'WARNING: Using default PIN!'):
+            with self.subTest(info=invalid), patch('yubikey_provision.ykman', side_effect=[
+                result(stdout=b'123'), result(stdout=invalid),
+            ]), self.assertRaisesRegex(AssertionError, 'management key'):
+                preflight_device('123', 5)
+
     def test_old_and_new_retry_counts_and_serial_guard(self):
         info = (b'PIV version: 5.4.0\nManagement key algorithm: TDES\n'
                 b'Management key is stored on the YubiKey, protected by PIN.\nPIN tries remaining: ')

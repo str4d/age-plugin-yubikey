@@ -18,10 +18,11 @@ def preflight_device(serial, timeout):
           "attach ONLY the dedicated YubiKey with the selected serial")
     info = ykman(["-d", serial, "piv", "info"], timeout)
     text = info.stdout.decode("utf-8")
-    check(info.returncode == 0 and re.search(r"(?m)^Management key algorithm:[ \t]+TDES$", text)
+    check(info.returncode == 0
+          and re.search(r"(?m)^Management key algorithm:[ \t]+(?:TDES|AES128|AES192|AES256)$", text)
           and "Management key is stored on the YubiKey, protected by PIN." in text
           and "Using default Management key!" not in text and "Using default PIN!" not in text,
-          "prepare a non-default PIV PIN and PIN-protected TDES management key first")
+          "prepare a non-default PIV PIN and a non-default PIN-protected TDES or AES management key first")
     tries = re.search(r"(?m)^PIN tries remaining:[ \t]+(\d+)(?:/(\d+)| or more)?$", text)
     check(tries and int(tries[1]) >= 2 and (tries[2] is None or tries[1] == tries[2]),
           "insufficient PIN retries or incomplete PIN retry count")

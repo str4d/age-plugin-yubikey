@@ -62,30 +62,37 @@ fn main() {
                 .long("--list-all")
                 .help("List recipients for all YubiKey keys that are compatible with age."),
         )
-        .flag(
-            Flag::new()
+        .option(
+            Opt::new("NAME")
                 .long("--name")
                 .help("Name for the generated identity. Defaults to 'age identity HEX_TAG'."),
         )
-        .flag(
-            Flag::new()
+        .option(
+            Opt::new("PIN-POLICY")
                 .long("--pin-policy")
                 .help("One of [always, once, never]. Defaults to 'once'."),
         )
-        .flag(
-            Flag::new()
+        .option(
+            Opt::new("SERIAL")
                 .long("--serial")
                 .help("Specify which YubiKey to use, if more than one is plugged in."),
         )
-        .flag(
-            Flag::new()
+        .option(
+            Opt::new("SLOT")
                 .long("--slot")
                 .help("Specify which slot to use. Defaults to first usable slot."),
         )
-        .flag(
-            Flag::new()
+        .option(
+            Opt::new("TOUCH-POLICY")
                 .long("--touch-policy")
                 .help("One of [always, cached, never]. Defaults to 'always'."),
+        )
+        .option(
+            Opt::new("TYPE")
+                .short("-t")
+                .long("--type")
+                .default_value("tagpq")
+                .help("Type of identity to generate. One of [tag, tagpq]."),
         );
     let page = builder.render();
 
