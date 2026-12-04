@@ -9,6 +9,154 @@ use std::process::{Command, Stdio};
 const PLUGIN_BIN: &str = env!("CARGO_BIN_EXE_age-plugin-yubikey");
 const RECIPIENT: &str = "age1yubikey1q2w7u3vpya839jxxuq8g0sedh3d740d4xvn639sqhr95ejj8vu3hyfumptt";
 
+type P384Kem = hpke::kem::MlKem1024P384;
+const P384_STANZA: &str = "mlkem1024p384-v1@age-plugin-yubikey.invalid";
+
+fn p384_keypair() -> (<P384Kem as hpke::Kem>::PrivateKey, String) {
+    use hpke::{Kem, Serializable};
+    let (sk, pk) =
+        P384Kem::gen_keypair_with_rng(&mut rand::rand_core::UnwrapErr(rand::rngs::SysRng));
+    (
+        sk,
+        age_core::primitives::bech32_encode(
+            Hrp::parse_unchecked("age1yubikeypq384"),
+            &pk.to_bytes(),
+        ),
+    )
+}
+
+fn unwrap_p384(sk: &<P384Kem as hpke::Kem>::PrivateKey, enc: &str, body: &[u8]) -> Vec<u8> {
+    use age_core::secrecy::ExposeSecret;
+    use hpke::Deserializable;
+    let enc = base64::prelude::BASE64_STANDARD_NO_PAD.decode(enc).unwrap();
+    let enc = <P384Kem as hpke::Kem>::EncappedKey::from_bytes(&enc).unwrap();
+    age_core::primitives::hpke_open::<P384Kem>(
+        &enc,
+        sk,
+        b"age-plugin-yubikey/mlkem1024p384/v1",
+        body,
+    )
+    .unwrap()
+    .expose_secret()
+    .to_vec()
+}
+
+#[test]
+fn p384_plugin_protocol_wraps_multiple_keys_for_multiple_recipients() {
+    let pairs = [p384_keypair(), p384_keypair()];
+    let mut conn =
+        age_core::plugin::Connection::open(Path::new(PLUGIN_BIN), "recipient-v1").unwrap();
+    conn.unidir_send(|mut phase| {
+        for (_, r) in &pairs {
+            phase.send("add-recipient", &[r.as_str()], &[])?;
+        }
+        phase.send("extension-labels", &[], &[])?;
+        phase.send("wrap-file-key", &[], &[1; 16])?;
+        phase.send("wrap-file-key", &[], &[2; 16])
+    })
+    .unwrap();
+    let mut counts = [0; 2];
+    let mut labeled = false;
+    conn.bidir_receive(&["labels", "recipient-stanza", "error"], |s, reply| {
+        match s.tag.as_str() {
+            "labels" => {
+                assert_eq!(s.args, ["postquantum"]);
+                labeled = true;
+            }
+            "recipient-stanza" => {
+                assert_eq!(s.args[1], P384_STANZA);
+                let i: usize = s.args[0].parse().unwrap();
+                let key = unwrap_p384(&pairs[counts[i]].0, &s.args[3], &s.body);
+                assert_eq!(key, vec![i as u8 + 1; 16]);
+                counts[i] += 1;
+            }
+            tag => panic!("unexpected {tag}"),
+        }
+        reply.ok(None)
+    })
+    .unwrap();
+    assert!(labeled);
+    assert_eq!(counts, [2, 2]);
+}
+
+#[test]
+fn p384_refuses_missing_labels_and_classical_mixing() {
+    for (labels, classical) in [(false, false), (true, true)] {
+        let (_, r) = p384_keypair();
+        let mut conn =
+            age_core::plugin::Connection::open(Path::new(PLUGIN_BIN), "recipient-v1").unwrap();
+        conn.unidir_send(|mut phase| {
+            phase.send("add-recipient", &[r.as_str()], &[])?;
+            if classical {
+                phase.send("add-recipient", &[RECIPIENT], &[])?;
+            }
+            if labels {
+                phase.send("extension-labels", &[], &[])?;
+            }
+            phase.send("wrap-file-key", &[], &[1; 16])
+        })
+        .unwrap();
+        let mut errors = 0;
+        conn.bidir_receive(&["labels", "error", "recipient-stanza"], |s, reply| {
+            assert_ne!(s.tag, "recipient-stanza");
+            if s.tag == "error" {
+                errors += 1;
+            }
+            reply.ok(None)
+        })
+        .unwrap();
+        assert!(errors > 0);
+    }
+}
+
+#[test]
+#[test_with::executable(age)]
+fn unmodified_age_cli_dispatches_p384_plugin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let alias = tmp.path().join(if cfg!(windows) {
+        "age-plugin-yubikeypq384.exe"
+    } else {
+        "age-plugin-yubikeypq384"
+    });
+    std::fs::copy(PLUGIN_BIN, &alias).unwrap();
+    let (sk, r) = p384_keypair();
+    let path = env::join_paths(
+        std::iter::once(tmp.path().to_path_buf())
+            .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut child = Command::new("age")
+        .args(["-r", &r])
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"public conformance test")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut lines = output.stdout.split(|&b| b == b'\n');
+    assert_eq!(lines.next().unwrap(), b"age-encryption.org/v1");
+    let line = std::str::from_utf8(lines.next().unwrap()).unwrap();
+    let fields: Vec<_> = line.split_whitespace().collect();
+    assert_eq!(fields[0], "->");
+    assert_eq!(fields[1], P384_STANZA);
+    let body = base64::prelude::BASE64_STANDARD_NO_PAD
+        .decode(lines.next().unwrap())
+        .unwrap();
+    assert_eq!(unwrap_p384(&sk, fields[3], &body).len(), 16);
+}
+
 fn hybrid_recipient() -> String {
     let mut raw = vec![0; 1184];
     raw.extend_from_slice(&[

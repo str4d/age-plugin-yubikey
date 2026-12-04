@@ -103,6 +103,7 @@ fn structurally_invalid_stanza_prevents_token_access() {
         "p256tagv2",
         "mlkem768p256tag",
         "mlkem768p256tagv2",
+        crate::native::mlkem1024p384tag::STANZA_TAG,
     ] {
         for malformed_first in [false, true] {
             let mut plugin = IdentityPlugin {
